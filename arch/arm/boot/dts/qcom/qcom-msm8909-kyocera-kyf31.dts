@@ -7,6 +7,7 @@
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <dt-bindings/sound/qcom,q6asm.h>
+#include <dt-bindings/soc/qcom,memshare.h>
 
 /*
  * Kyocera Gratina 4G (KYF31): an MSM8909 flip phone with a PM8916.
@@ -51,6 +52,51 @@
 		kc@8da00000 {
 			reg = <0x8da00000 0x600000>;
 			no-map;
+		};
+
+		/* Handed to the modem through memshare (stock: 2 MiB for the "modem" client) */
+		memshare_mem: memshare {
+			size = <0x200000>;
+			alignment = <0x100000>;
+			alloc-ranges = <0x86800000 0x8000000>;
+			no-map;
+		};
+	};
+
+	/* The earpiece sits behind an amplifier switched by GPIO 24 (stock "Rcv amp") */
+	earpiece_amp: audio-amplifier {
+		compatible = "simple-audio-amplifier";
+		enable-gpios = <&tlmm 24 GPIO_ACTIVE_HIGH>;
+		sound-name-prefix = "Earpiece Amp";
+		pinctrl-names = "default";
+		pinctrl-0 = <&earpiece_amp_default>;
+	};
+
+	/*
+	 * The modem asks for memory during its initialisation; without an answer it may stop
+	 * with "Watchdog detects stalled initialization".
+	 */
+	memshare {
+		compatible = "qcom,memshare";
+		qcom,legacy-client = <&memshare_modem>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		mpss@0 {
+			reg = <MEMSHARE_PROC_MPSS_V01>;
+			qcom,qrtr-node = <0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* The KYF31's modem allocates as client 0 and frees as client 1 */
+			memshare_modem: modem@0 {
+				reg = <0>;
+				memory-region = <&memshare_mem>;
+			};
+
+			modem@1 {
+				reg = <1>;
+			};
 		};
 	};
 
@@ -213,6 +259,9 @@
 };
 
 &pm8916_codec {
+	/* stock: qcom,msm-mbhc-hphl-swh = 1 (normally closed), gnd-swh = 0 (normally open) */
+	qcom,gnd-jack-type-normally-open;
+	qcom,micbias1-ext-cap;
 	status = "okay";
 };
 
@@ -241,13 +290,24 @@
 };
 
 /*
- * Stock routing, for the outputs still to be set up: loudspeaker, earpiece behind an
- * amplifier on GPIO 24 ("Rcv amp"), AMIC1/3 on MIC BIAS External, AMIC2 on Internal2.
+ * Outputs: the loudspeaker on the codec's speaker driver, the earpiece on EAR through the
+ * GPIO 24 amplifier, a headset jack on HPH. Microphones as on stock: AMIC1/3 on MIC BIAS
+ * External, AMIC2 (the headset's) on Internal2.
  */
 &sound {
 	compatible = "qcom,msm8916-qdsp6-sndcard";
 	model = "kyf31";
+	aux-devs = <&earpiece_amp>;
+	widgets =
+		"Speaker", "Loudspeaker",
+		"Speaker", "Earpiece";
 	audio-routing =
+		"Loudspeaker", "SPK_OUT",
+		"Earpiece Amp INL", "EAR",
+		"Earpiece Amp INR", "EAR",
+		"Earpiece", "Earpiece Amp OUTL",
+		"Headphone Jack", "HPH_L",
+		"Headphone Jack", "HPH_R",
 		"AMIC1", "MIC BIAS External1",
 		"AMIC2", "MIC BIAS Internal2",
 		"AMIC3", "MIC BIAS External1";
@@ -302,6 +362,13 @@
 };
 
 &tlmm {
+	earpiece_amp_default: earpiece-amp-default-state {
+		pins = "gpio24";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
 	lid_default: lid-default-state {
 		pins = "gpio25";
 		function = "gpio";
