@@ -779,6 +779,13 @@ config TOUCHSCREEN_HTCPEN
 	  To compile this driver as a module, choose M here: the
 	  module will be called htcpen.
 
+config TOUCHSCREEN_PCT1332QN
+	tristate "PixArt PCT1332QN touch controller"
+	depends on I2C
+	help
+	  Say Y here for the PixArt PCT1332QN capacitive touch controller, used
+	  for the touch-sensitive keypad of the Kyocera KYF31.
+
 config TOUCHSCREEN_PENMOUNT
 	tristate "Penmount serial touchscreen"
 	select SERIO
