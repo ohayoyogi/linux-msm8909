@@ -768,6 +768,15 @@ config BATTERY_PM8916_BMS_VM
 	  To compile this driver as module, choose M here: the
 	  module will be called pm8916_bms_vm.
 
+config CHARGER_SMB1357
+	tristate "Qualcomm SMB1357 charger status"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  Report the state of a Qualcomm (Summit) SMB1357 charger, which charges on
+	  its own: whether a supply is present and the battery charging. Found in
+	  the Kyocera KYF31.
+
 config CHARGER_PM8916_LBC
 	tristate "Qualcomm PM8916 Linear Battery Charger support"
 	depends on MFD_SPMI_PMIC || COMPILE_TEST
