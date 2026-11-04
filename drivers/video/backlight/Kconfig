@@ -497,6 +497,15 @@ config BACKLIGHT_GPIO
 	  If you have a LCD backlight adjustable by GPIO, say Y to enable
 	  this driver.
 
+config BACKLIGHT_LV5216
+	tristate "Sanyo LV5216 Backlight"
+	depends on I2C
+	depends on GPIOLIB
+	depends on LEDS_CLASS
+	help
+	  If you have a Sanyo LV5216 LED driver (main LCD backlight and keypad
+	  backlight, e.g. in the Kyocera KYF31), say Y to enable this driver.
+
 config BACKLIGHT_LV5207LP
 	tristate "Sanyo LV5207LP Backlight"
 	depends on I2C
