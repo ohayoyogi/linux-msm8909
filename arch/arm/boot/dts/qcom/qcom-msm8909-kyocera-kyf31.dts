@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+/dts-v1/;
+
+#include "qcom-msm8909-pm8916.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/sound/qcom,q6afe.h>
+#include <dt-bindings/sound/qcom,q6asm.h>
+
+/*
+ * Kyocera Gratina 4G (KYF31): an MSM8909 flip phone with a PM8916.
+ * The display is handed over by lk2nd as a simple-framebuffer.
+ */
+/ {
+	model = "Kyocera Gratina 4G (KYF31)";
+	compatible = "kyocera,kyf31", "qcom,msm8909";
+	chassis-type = "handset";
+
+	aliases {
+		mmc0 = &sdhc_1;
+		mmc1 = &sdhc_2;
+	};
+
+	chosen {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/*
+		 * lk2nd fills in reg/size/format and enables it (lk2nd.pass-simplefb). The
+		 * resources keep the display that lk2nd set up powered once unused power
+		 * domains, clocks and regulators are switched off.
+		 */
+		framebuffer {
+			compatible = "simple-framebuffer";
+			power-domains = <&gcc MDSS_GDSC>;
+			clocks = <&gcc GCC_MDSS_AHB_CLK>,
+				 <&gcc GCC_MDSS_AXI_CLK>,
+				 <&gcc GCC_MDSS_VSYNC_CLK>,
+				 <&gcc GCC_MDSS_MDP_CLK>;
+			vdda-supply = <&pm8916_l2>;
+			vdd-supply = <&pm8916_l17>;
+			vddio-supply = <&pm8916_l15>;
+			status = "disabled";
+		};
+	};
+
+	reserved-memory {
+		/* Reserved by the stock firmware ("kc_region"); not used by Linux */
+		kc@8da00000 {
+			reg = <0x8da00000 0x600000>;
+			no-map;
+		};
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+
+		pinctrl-0 = <&lid_default>;
+		pinctrl-names = "default";
+
+		event-lid {
+			label = "Lid";
+			gpios = <&tlmm 25 GPIO_ACTIVE_LOW>;
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_LID>;
+			debounce-interval = <25>;
+			wakeup-source;
+		};
+	};
+
+	keypad {
+		compatible = "gpio-matrix-keypad";
+
+		pinctrl-0 = <&keypad_row_default &keypad_col_default>;
+		pinctrl-names = "default";
+
+		col-scan-delay-us = <1>;
+		debounce-delay-ms = <25>;
+		gpio-activelow;
+		linux,no-autorepeat;
+		wakeup-source;
+
+		row-gpios = <&tlmm 94 GPIO_ACTIVE_LOW>,
+			    <&tlmm 95 GPIO_ACTIVE_LOW>,
+			    <&tlmm 96 GPIO_ACTIVE_LOW>,
+			    <&tlmm 97 GPIO_ACTIVE_LOW>,
+			    <&tlmm 98 GPIO_ACTIVE_LOW>,
+			    <&tlmm 91 GPIO_ACTIVE_LOW>;
+
+		col-gpios = <&tlmm 16 GPIO_ACTIVE_LOW>,
+			    <&tlmm 17 GPIO_ACTIVE_LOW>,
+			    <&tlmm 34 GPIO_ACTIVE_LOW>,
+			    <&tlmm 57 GPIO_ACTIVE_LOW>,
+			    <&tlmm 92 GPIO_ACTIVE_LOW>,
+			    <&tlmm 3 GPIO_ACTIVE_LOW>,
+			    <&tlmm 28 GPIO_ACTIVE_LOW>,
+			    <&tlmm 33 GPIO_ACTIVE_LOW>;
+
+		/* Codes as the stock kernel reports them (KEY_F1..F7 are the soft, mail, browser and F keys) */
+		linux,keymap = <
+			MATRIX_KEY(0, 0, KEY_1)
+			MATRIX_KEY(0, 1, KEY_4)
+			MATRIX_KEY(0, 2, KEY_7)
+			MATRIX_KEY(0, 3, KEY_KPASTERISK)
+			MATRIX_KEY(0, 4, KEY_F4)
+			MATRIX_KEY(1, 0, KEY_2)
+			MATRIX_KEY(1, 1, KEY_5)
+			MATRIX_KEY(1, 2, KEY_8)
+			MATRIX_KEY(1, 3, KEY_0)
+			MATRIX_KEY(1, 4, KEY_F3)
+			MATRIX_KEY(2, 0, KEY_3)
+			MATRIX_KEY(2, 1, KEY_6)
+			MATRIX_KEY(2, 2, KEY_9)
+			MATRIX_KEY(2, 3, 253) /* "#"; no name in input-event-codes.h */
+			MATRIX_KEY(2, 4, KEY_CLEAR)
+			MATRIX_KEY(3, 5, KEY_ENTER)
+			MATRIX_KEY(3, 6, KEY_UP)
+			MATRIX_KEY(3, 7, KEY_RIGHT)
+			MATRIX_KEY(4, 6, KEY_LEFT)
+			MATRIX_KEY(4, 7, KEY_DOWN)
+			MATRIX_KEY(5, 0, KEY_F7)
+			MATRIX_KEY(5, 1, KEY_F5)
+			MATRIX_KEY(5, 2, KEY_F6)
+			MATRIX_KEY(5, 3, KEY_F1)
+			MATRIX_KEY(5, 4, KEY_SEND)
+			MATRIX_KEY(5, 5, KEY_F2)
+		>;
+	};
+};
+
+/*
+ * The stock firmware has a 5 MiB peripheral region (wcnss + mba) at 0x8d500000 and its
+ * own kc_region right after it, so the SoC defaults (7 MiB wcnss, mba at 0x8dc00000)
+ * would run into kc_region.
+ */
+&wcnss_mem {
+	reg = <0x8d500000 0x400000>;
+};
+
+&mba_mem {
+	reg = <0x8d900000 0x100000>;
+};
+
+/* Panel supplies, from the stock DSI panel entries: vdd 2.8 V, vddio 1.8 V */
+&pm8916_l15 {
+	regulator-min-microvolt = <1800000>;
+	regulator-max-microvolt = <1800000>;
+};
+
+&pm8916_l17 {
+	regulator-min-microvolt = <2800000>;
+	regulator-max-microvolt = <2800000>;
+};
+
+&pm8916_resin {
+	status = "disabled";
+};
+
+&sdhc_1 {
+	status = "okay";
+};
+
+&sdhc_2 {
+	/* No card-detect line; the slot sits behind the battery */
+	broken-cd;
+	status = "okay";
+};
+
+/*
+ * VBUS goes to the external SMB1357 charger, not to the PM8916 USBIN (the stock DT sets
+ * qcom,use-external-charger), so pm8916_usbin never reports a cable, and the PHY does not
+ * sense it either. Until there is a driver for the SMB1357, userspace tells the controller
+ * through the role switch (echo device > /sys/class/usb_role/.../role).
+ */
+&usb {
+	dr_mode = "peripheral";
+	usb-role-switch;
+	status = "okay";
+};
+
+&usb_hs_phy {
+	/* Tuning from the stock qcom,hsusb-otg-phy-init-seq */
+	qcom,init-seq = /bits/ 8 <0x0 0x73>,
+				 <0x1 0x3f>,
+				 <0x2 0x33>,
+				 <0x3 0x33>;
+};
+
+/*
+ * Sound through QDSP6 in the modem firmware, as on stock. Driving LPASS directly as MSM8916
+ * phones can (apq8016-sbc) resets the board the moment lpass-cpu touches its registers (PON:
+ * PS_HOLD, not the watchdog); stock also leaves LPASS to the modem. The codec is the
+ * internal one, the digital part in the SoC and the analog part in the PM8916.
+ * The modem needs its firmware (modem partition, image/) and rmtfs, pd-mapper and
+ * tqftpserv in userspace; it is started from userspace once those are up.
+ */
+&apr {
+	status = "okay";
+};
+
+&lpass {
+	status = "reserved"; /* controlled by QDSP6 */
+};
+
+&lpass_codec {
+	status = "okay";
+};
+
+&mpss {
+	status = "okay";
+};
+
+&pm8916_codec {
+	status = "okay";
+};
+
+&q6afedai {
+	dai@16 {
+		reg = <PRIMARY_MI2S_RX>;
+		qcom,sd-lines = <0 1>;
+	};
+
+	dai@20 {
+		reg = <TERTIARY_MI2S_TX>;
+		qcom,sd-lines = <0 1>;
+	};
+};
+
+&q6asmdai {
+	dai@0 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
+		direction = <Q6ASM_DAI_RX>;
+	};
+
+	dai@1 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA2>;
+		direction = <Q6ASM_DAI_TX>;
+	};
+};
+
+/*
+ * Stock routing, for the outputs still to be set up: loudspeaker, earpiece behind an
+ * amplifier on GPIO 24 ("Rcv amp"), AMIC1/3 on MIC BIAS External, AMIC2 on Internal2.
+ */
+&sound {
+	compatible = "qcom,msm8916-qdsp6-sndcard";
+	model = "kyf31";
+	audio-routing =
+		"AMIC1", "MIC BIAS External1",
+		"AMIC2", "MIC BIAS Internal2",
+		"AMIC3", "MIC BIAS External1";
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&cdc_pdm_default>;
+	pinctrl-1 = <&cdc_pdm_sleep>;
+	status = "okay";
+
+	frontend0-dai-link {
+		link-name = "MultiMedia1";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
+		};
+	};
+
+	frontend1-dai-link {
+		link-name = "MultiMedia2";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
+		};
+	};
+
+	backend0-dai-link {
+		link-name = "Primary MI2S";
+
+		cpu {
+			sound-dai = <&q6afedai PRIMARY_MI2S_RX>;
+		};
+		platform {
+			sound-dai = <&q6routing>;
+		};
+		codec {
+			sound-dai = <&lpass_codec 0>, <&pm8916_codec 0>;
+		};
+	};
+
+	backend1-dai-link {
+		link-name = "Tertiary MI2S";
+
+		cpu {
+			sound-dai = <&q6afedai TERTIARY_MI2S_TX>;
+		};
+		platform {
+			sound-dai = <&q6routing>;
+		};
+		codec {
+			sound-dai = <&lpass_codec 1>, <&pm8916_codec 1>;
+		};
+	};
+};
+
+&tlmm {
+	lid_default: lid-default-state {
+		pins = "gpio25";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	keypad_row_default: keypad-row-default-state {
+		pins = "gpio94", "gpio95", "gpio96", "gpio97", "gpio98", "gpio91";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	keypad_col_default: keypad-col-default-state {
+		pins = "gpio16", "gpio17", "gpio34", "gpio57", "gpio92", "gpio3",
+		       "gpio28", "gpio33";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
