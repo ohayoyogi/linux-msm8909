@@ -550,6 +550,31 @@ static struct clk_rcg2 camss_top_ahb_clk_src = {
 	}
 };
 
+/*
+ * The internal codec's MCLK. The modem's QDSP6 owns the rest of the audio clocks (LPASS
+ * AHB, the MI2S bit clocks), so only this one is here; it is XO-derived.
+ */
+static const struct freq_tbl ftbl_codec_digcodec_clk_src[] = {
+	F(9600000, P_XO, 2, 0, 0),
+	F(12288000, P_XO, 1, 16, 25),
+	F(19200000, P_XO, 1, 0, 0),
+	{ }
+};
+
+static struct clk_rcg2 codec_digcodec_clk_src = {
+	.cmd_rcgr = 0x1c09c,
+	.mnd_width = 8,
+	.hid_width = 5,
+	.parent_map = gcc_xo_map,
+	.freq_tbl = ftbl_codec_digcodec_clk_src,
+	.clkr.hw.init = &(struct clk_init_data) {
+		.name = "codec_digcodec_clk_src",
+		.parent_data = gcc_xo_data,
+		.num_parents = ARRAY_SIZE(gcc_xo_data),
+		.ops = &clk_rcg2_ops,
+	}
+};
+
 static const struct freq_tbl ftbl_crypto_clk_src[] = {
 	F(50000000, P_GPLL0, 16, 0, 0),
 	F(80000000, P_GPLL0, 10, 0, 0),
@@ -1947,6 +1972,24 @@ static struct clk_branch gcc_camss_vfe_axi_clk = {
 	}
 };
 
+static struct clk_branch gcc_codec_digcodec_clk = {
+	.halt_reg = 0x1c0b0,
+	.halt_check = BRANCH_HALT,
+	.clkr = {
+		.enable_reg = 0x1c0b0,
+		.enable_mask = BIT(0),
+		.hw.init = &(struct clk_init_data) {
+			.name = "gcc_codec_digcodec_clk",
+			.parent_hws = (const struct clk_hw*[]) {
+				&codec_digcodec_clk_src.clkr.hw,
+			},
+			.num_parents = 1,
+			.ops = &clk_branch2_ops,
+			.flags = CLK_SET_RATE_PARENT,
+		}
+	}
+};
+
 static struct clk_branch gcc_gp1_clk = {
 	.halt_reg = 0x08000,
 	.halt_check = BRANCH_HALT,
@@ -2517,6 +2560,7 @@ static struct clk_regmap *gcc_msm8909_clocks[] = {
 	[CAMSS_GP0_CLK_SRC] = &camss_gp0_clk_src.clkr,
 	[CAMSS_GP1_CLK_SRC] = &camss_gp1_clk_src.clkr,
 	[CAMSS_TOP_AHB_CLK_SRC] = &camss_top_ahb_clk_src.clkr,
+	[CODEC_DIGCODEC_CLK_SRC] = &codec_digcodec_clk_src.clkr,
 	[CRYPTO_CLK_SRC] = &crypto_clk_src.clkr,
 	[CSI0_CLK_SRC] = &csi0_clk_src.clkr,
 	[CSI0PHYTIMER_CLK_SRC] = &csi0phytimer_clk_src.clkr,
@@ -2592,6 +2636,7 @@ static struct clk_regmap *gcc_msm8909_clocks[] = {
 	[GCC_CAMSS_VFE0_CLK] = &gcc_camss_vfe0_clk.clkr,
 	[GCC_CAMSS_VFE_AHB_CLK] = &gcc_camss_vfe_ahb_clk.clkr,
 	[GCC_CAMSS_VFE_AXI_CLK] = &gcc_camss_vfe_axi_clk.clkr,
+	[GCC_CODEC_DIGCODEC_CLK] = &gcc_codec_digcodec_clk.clkr,
 	[GCC_GP1_CLK] = &gcc_gp1_clk.clkr,
 	[GCC_GP2_CLK] = &gcc_gp2_clk.clkr,
 	[GCC_GP3_CLK] = &gcc_gp3_clk.clkr,
