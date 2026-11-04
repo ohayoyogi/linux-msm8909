@@ -5,6 +5,7 @@
 #include "qcom-msm8909-pm8916.dtsi"
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/input.h>
+#include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <dt-bindings/sound/qcom,q6asm.h>
 #include <dt-bindings/soc/qcom,memshare.h>
@@ -231,6 +232,12 @@
 	reg = <0x8ea00000 0x100000>;
 };
 
+/* The keypad touch sensor's I/O */
+&pm8916_l14 {
+	regulator-min-microvolt = <1800000>;
+	regulator-max-microvolt = <1800000>;
+};
+
 /* Panel supplies, from the stock DSI panel entries: vdd 2.8 V, vddio 1.8 V */
 &pm8916_l15 {
 	regulator-min-microvolt = <1800000>;
@@ -327,9 +334,18 @@
 	};
 };
 
-/* pct13xx touch sensor on the keypad (0x33) */
+/* The touch sensor on the keypad surface (stock "pct13xx_ts") */
 &blsp_i2c5 {
 	status = "okay";
+
+	touchpad@33 {
+		compatible = "pixart,pct1332qn";
+		reg = <0x33>;
+		interrupts-extended = <&tlmm 50 IRQ_TYPE_EDGE_RISING>;
+		reset-gpios = <&tlmm 65 GPIO_ACTIVE_LOW>;
+		enable-gpios = <&pm8916_gpios 4 GPIO_ACTIVE_HIGH>;	/* its LDO */
+		vddio-supply = <&pm8916_l14>;
+	};
 };
 
 &lpass {
