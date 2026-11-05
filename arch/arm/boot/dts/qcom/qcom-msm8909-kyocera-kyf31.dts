@@ -319,9 +319,19 @@
 	};
 };
 
-/* Camera and the LD7032 (0x30) */
+/* Camera and the outer display's controller */
 &blsp_i2c3 {
 	status = "okay";
+
+	/* 128x36 monochrome OLED on the outside of the lid (stock "kc,disp_ext_sub") */
+	display@30 {
+		compatible = "ldt,ld7032";
+		reg = <0x30>;
+		vh-gpios = <&pm8916_gpios 1 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&pm8916_gpios 2 GPIO_ACTIVE_LOW>;
+		vdd-supply = <&pm8916_l5>;
+		vio-supply = <&pm8916_l6>;
+	};
 };
 
 /* SMB1357 charger (0x1c) */
