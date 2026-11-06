@@ -108,7 +108,7 @@
 			regulator-max-microvolt = <3300000>;
 		};
 
-		l10 {};
+		pm8916_l10: l10 {};
 
 		pm8916_l11: l11 {
 			regulator-min-microvolt = <2950000>;

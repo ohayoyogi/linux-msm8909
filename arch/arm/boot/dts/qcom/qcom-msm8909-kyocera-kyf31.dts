@@ -34,7 +34,7 @@
 		 * resources keep the display that lk2nd set up powered once unused power
 		 * domains, clocks and regulators are switched off.
 		 */
-		framebuffer {
+		framebuffer0: framebuffer {
 			compatible = "simple-framebuffer";
 			power-domains = <&gcc MDSS_GDSC>;
 			clocks = <&gcc GCC_MDSS_AHB_CLK>,
@@ -103,6 +103,17 @@
 					      <3604000 2>,
 					      <3544000 1>,
 					      <3400000 0>;
+	};
+
+	/*
+	 * The panel's power: DCS display off / sleep in and back through the DSI host lk2nd
+	 * left running (MDP3 has no DRM driver), following the blanking of the main display.
+	 */
+	panel-power@1ac8000 {
+		compatible = "qcom,dsi-dcs-lcd-power";
+		reg = <0x01ac8000 0x300>;
+		backlight = <&backlight>;
+		display = <&framebuffer0>;
 	};
 
 	/* The earpiece sits behind an amplifier switched by GPIO 24 (stock "Rcv amp") */
@@ -303,7 +314,7 @@
 &blsp_i2c1 {
 	status = "okay";
 
-	backlight@74 {
+	backlight: backlight@74 {
 		compatible = "sanyo,lv5216";
 		reg = <0x74>;
 		reset-gpios = <&tlmm 0 GPIO_ACTIVE_LOW>;
