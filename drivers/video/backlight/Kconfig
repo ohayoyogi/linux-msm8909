@@ -497,6 +497,16 @@ config BACKLIGHT_GPIO
 	  If you have a LCD backlight adjustable by GPIO, say Y to enable
 	  this driver.
 
+config LCD_QCOM_DSI_DCS
+	tristate "Panel power through a running Qualcomm DSI host"
+	depends on LCD_CLASS_DEVICE && HAS_DMA
+	depends on ARCH_QCOM || COMPILE_TEST
+	help
+	  Switch a DSI panel off and on with DCS commands sent through a
+	  Qualcomm DSI 6G host left running by the bootloader, for boards whose
+	  display is a simple-framebuffer (e.g. MSM8909). Follows the blanking
+	  of the framebuffer and takes the backlight along.
+
 config BACKLIGHT_LV5216
 	tristate "Sanyo LV5216 Backlight"
 	depends on I2C
