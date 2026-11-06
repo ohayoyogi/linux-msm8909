@@ -34,6 +34,7 @@ struct camss_video_ops {
 };
 
 struct camss_video {
+	bool contig;		/* no IOMMU: physically contiguous buffers */
 	struct camss *camss;
 	struct vb2_queue vb2_q;
 	struct video_device vdev;
