@@ -338,6 +338,14 @@ static const struct drm_connector_funcs ld7032_connector_funcs = {
 	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
 };
 
+/*
+ * The controller and the I2C pull-ups are only powered while the CRTC is on: enable it
+ * before the planes are updated, not after as the default commit order does.
+ */
+static const struct drm_mode_config_helper_funcs ld7032_mode_config_helper_funcs = {
+	.atomic_commit_tail = drm_atomic_helper_commit_tail_rpm,
+};
+
 static const struct drm_mode_config_funcs ld7032_mode_config_funcs = {
 	.fb_create = drm_gem_fb_create_with_dirty,
 	.atomic_check = drm_atomic_helper_check,
@@ -392,6 +400,7 @@ static int ld7032_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 	drm->mode_config.funcs = &ld7032_mode_config_funcs;
+	drm->mode_config.helper_private = &ld7032_mode_config_helper_funcs;
 	drm->mode_config.min_width = drm->mode_config.max_width = LD7032_WIDTH;
 	drm->mode_config.min_height = drm->mode_config.max_height = LD7032_HEIGHT;
 
