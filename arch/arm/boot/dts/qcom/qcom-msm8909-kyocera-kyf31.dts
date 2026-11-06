@@ -364,6 +364,14 @@
 &blsp_i2c3 {
 	status = "okay";
 
+	/* The module's focus motor */
+	camera_vcm: focus@c {
+		compatible = "rohm,bu64243gwz";
+		reg = <0x0c>;
+		vcc-supply = <&pm8916_l17>;
+		vio-supply = <&pm8916_l6>;
+	};
+
 	/* Sunny Q8V19W module: OV8858, two lanes (stock lane_assign 0x4320, lane_mask 0x7) */
 	camera@10 {
 		compatible = "ovti,ov8858";
@@ -378,6 +386,7 @@
 		reset-gpios = <&tlmm 35 GPIO_ACTIVE_LOW>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&cam_mclk0_default &cam_reset_default>;
+		lens-focus = <&camera_vcm>;
 		rotation = <90>;	/* stock qcom,mount-angle */
 		orientation = <1>;	/* back */
 
