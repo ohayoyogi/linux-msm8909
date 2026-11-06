@@ -18,6 +18,7 @@ qcom-camss-objs += \
 		camss-tpg.o \
 		camss-tpg-gen1.o \
 		camss-vfe.o \
+		camss-vfe-32.o \
 		camss-vfe-4-1.o \
 		camss-vfe-4-7.o \
 		camss-vfe-4-8.o \
