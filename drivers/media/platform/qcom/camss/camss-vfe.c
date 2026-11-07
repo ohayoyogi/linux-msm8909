@@ -2155,6 +2155,15 @@ int msm_vfe_register_entities(struct vfe_device *vfe,
 
 		v4l2_set_subdevdata(sd, &vfe->line[i]);
 
+		if (i == VFE_LINE_PIX && vfe->res->hw_ops->init_pix_ctrls) {
+			ret = vfe->res->hw_ops->init_pix_ctrls(&vfe->line[i]);
+			if (ret < 0) {
+				dev_err(dev, "Failed to init controls: %d\n", ret);
+				goto error_init;
+			}
+			sd->ctrl_handler = &vfe->line[i].ctrls;
+		}
+
 		ret = vfe_init_formats(sd, NULL);
 		if (ret < 0) {
 			dev_err(dev, "Failed to init format: %d\n", ret);
@@ -2254,6 +2263,8 @@ void msm_vfe_unregister_entities(struct vfe_device *vfe)
 		msm_video_unregister(video_out);
 		v4l2_device_unregister_subdev(sd);
 		media_entity_cleanup(&sd->entity);
+		if (sd->ctrl_handler)
+			v4l2_ctrl_handler_free(sd->ctrl_handler);
 	}
 }
 

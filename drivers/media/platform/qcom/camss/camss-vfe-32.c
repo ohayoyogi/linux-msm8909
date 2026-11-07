@@ -32,6 +32,8 @@
 #define VFE_0_MODULE_CFG_DEMOSAIC	BIT(4)
 #define VFE_0_MODULE_CFG_CROP		BIT(10)
 #define VFE_0_MODULE_CFG_MAIN_SCALER	BIT(11)
+#define VFE_0_MODULE_CFG_WB		BIT(12)
+#define VFE_0_MODULE_CFG_CCM		BIT(14)
 #define VFE_0_MODULE_CFG_RGB_LUT	BIT(15)
 #define VFE_0_MODULE_CFG_COLOR_CONV	BIT(18)
 #define VFE_0_MODULE_CFG_CHROMA_SUBS	BIT(23)
@@ -144,6 +146,10 @@
 #define VFE_0_SCALE_V_IMAGE_SIZE	0x378
 #define VFE_0_SCALE_V_PHASE		0x37c
 #define VFE_0_SCALE_V_STRIPE		0x380
+#define VFE_0_WB_CFG			0x384
+#define VFE_0_CCM_COEFF_n(n)		(0x388 + 4 * (n))
+#define VFE_0_CCM_OFFSET_n(n)		(0x3ac + 4 * (n))
+#define VFE_0_CCM_Q			0x3b8
 #define VFE_0_RGB_LUT_BANK_SEL		0x3bc
 #define VFE_0_COLOR_CONV_n(n)		(0x3c4 + 4 * (n))
 #define VFE_0_CHROMA_SUBS_CFG		0x4f8
@@ -211,26 +217,20 @@ static const struct { u32 reg, val; } vfe32_qos[] = {
 #define VFE32_UB_SIZE_PIX_C		(VFE32_UB_SIZE - VFE32_UB_SIZE_PIX_Y - 1)
 
 /*
- * Rendering of the pixel path, until there are controls for it: black level (of an
- * 8-bit full scale), white balance gains (1/128) for the R and B channels, and the
- * transfer curve (0 linear, 1 sRGB). They apply on the next stream start. The black
- * level and gains are folded into the per-channel RGB LUTs.
+ * Rendering of the pixel path. White balance, black level and saturation are controls
+ * of the PIX subdev; the transfer curve and the colour matrix (Q7, row-major RGB, as
+ * from a tuning file) are module parameters, applied when the stream starts.
  */
-static unsigned int pix_black = 4;
-module_param(pix_black, uint, 0644);
-MODULE_PARM_DESC(pix_black, "VFE32 pixel path black level (8-bit scale)");
-static unsigned int pix_wb_r = 128;
-module_param(pix_wb_r, uint, 0644);
-MODULE_PARM_DESC(pix_wb_r, "VFE32 pixel path red gain (128 = 1.0)");
-static unsigned int pix_wb_b = 128;
-module_param(pix_wb_b, uint, 0644);
-MODULE_PARM_DESC(pix_wb_b, "VFE32 pixel path blue gain (128 = 1.0)");
 static unsigned int pix_gamma = 1;
 module_param(pix_gamma, uint, 0644);
 MODULE_PARM_DESC(pix_gamma, "VFE32 pixel path transfer curve (0 linear, 1 sRGB)");
-static unsigned int pix_lut_map = 0x021;
-module_param(pix_lut_map, uint, 0644);
-MODULE_PARM_DESC(pix_lut_map, "VFE32 RGB LUT channel order, nibbles ch2..ch0 (0 R, 1 G, 2 B)");
+static int pix_ccm[9] = { 128, 0, 0, 0, 128, 0, 0, 0, 128 };
+module_param_array(pix_ccm, int, NULL, 0644);
+MODULE_PARM_DESC(pix_ccm, "VFE32 pixel path colour matrix, Q7, row-major R,G,B");
+/* The colour matrix works on 12 bits: RAW10 << 2 */
+static int pix_off_shift = -2;
+module_param(pix_off_shift, int, 0644);
+MODULE_PARM_DESC(pix_off_shift, "VFE32 colour matrix offsets: RAW10 >> this");
 
 static u16 vfe_get_ub_size(u8 vfe_id)
 {
@@ -726,25 +726,18 @@ static const u16 vfe32_srgb[129] = {
 	995, 999, 1003, 1006, 1010, 1013, 1017, 1020, 1024,
 };
 
-/* The LUT's output (0..256) for an input x of 0..256: black level, gain, transfer curve */
-static u32 vfe32_lut_value(u32 x, u32 gain)
+/* The LUT's output (0..256) for an input x of 0..256 */
+static u32 vfe32_lut_value(u32 x)
 {
-	u32 black = min(pix_black, 128u), v, i, f;
+	u32 i, f, v;
 
-	if (x <= black)
-		return 0;
+	if (!pix_gamma || x >= 256)
+		return x;
 
-	/* linear value, 0..32768 (1 << 15 is full scale) */
-	v = min_t(u32, ((x - black) << 15) / (256 - black) * gain / 128, 1 << 15);
-	if (!pix_gamma)
-		return DIV_ROUND_CLOSEST(v, 128);
-
-	i = v >> 8;
-	f = v & 0xff;
-	if (i >= 128)
-		return 256;
-	v = vfe32_srgb[i] * (256 - f) + vfe32_srgb[i + 1] * f;
-	return DIV_ROUND_CLOSEST(v, 1024);
+	i = x >> 1;
+	f = x & 1;
+	v = vfe32_srgb[i] * (2 - f) + vfe32_srgb[i + 1] * f;
+	return DIV_ROUND_CLOSEST(v, 8);
 }
 
 /*
@@ -757,19 +750,14 @@ static void vfe_set_rgb_lut_cfg(struct vfe_device *vfe)
 	unsigned int ch, i;
 
 	for (ch = 0; ch < 3; ch++) {
-		u32 colour = (pix_lut_map >> (4 * ch)) & 0xf;
-		u32 gain = colour == 0 ? pix_wb_r : colour == 2 ? pix_wb_b : 128;
-		u32 base = vfe32_lut_value(0, gain), next;
-
 		writel_relaxed(VFE_0_DMI_CFG_DEFAULT | VFE_0_DMI_RGB_LUT_CHn_BANK0(ch),
 			       vfe->base + VFE_0_DMI_CFG);
 		writel_relaxed(0, vfe->base + VFE_0_DMI_ADDR);
 		for (i = 0; i < VFE_0_RGB_LUT_ENTRIES; i++) {
-			next = vfe32_lut_value(4 * (i + 1), gain);
-			base = min(base, 255u);
-			writel_relaxed(base | min(next - base, 255u) << 8,
+			u32 base = vfe32_lut_value(4 * i), next = vfe32_lut_value(4 * (i + 1));
+
+			writel_relaxed(min(base, 255u) | min(next - base, 255u) << 8,
 				       vfe->base + VFE_0_DMI_DATA_LO);
-			base = next;
 		}
 		writel_relaxed(VFE_0_DMI_CFG_DEFAULT, vfe->base + VFE_0_DMI_CFG);
 		writel_relaxed(0, vfe->base + VFE_0_DMI_ADDR);
@@ -793,13 +781,65 @@ static const u32 vfe32_color_conv[] = {
 	128 << 16 | 128,
 };
 
+static struct {
+	u32 r_gain, b_gain;	/* Q7 */
+	u32 black;		/* RAW10 */
+	u32 saturation;		/* Q7 */
+} vfe32_colour = { 128, 128, 16, 128 };
+
+/*
+ * The processing runs in G, B, R order: white balance gains, then the colour matrix,
+ * whose offsets take the black level off (scaled by the gains and the matrix row),
+ * then the LUT, then RGB to YCbCr with the chroma scaled for saturation.
+ */
+static void vfe32_apply_colour(struct vfe_device *vfe)
+{
+	/* hardware order G, B, R as indexes of RGB */
+	static const u8 hw[3] = { 1, 2, 0 };
+	u32 gain[3] = { vfe32_colour.r_gain, 128, vfe32_colour.b_gain };
+	unsigned int i, j, n = 0;
+	u32 c;
+
+	writel_relaxed(min(gain[1], 511u) | min(gain[2], 511u) << 9 | min(gain[0], 511u) << 18,
+		       vfe->base + VFE_0_WB_CFG);
+
+	for (i = 0; i < 3; i++)
+		for (j = 0; j < 3; j++)
+			writel_relaxed(clamp(pix_ccm[3 * hw[i] + hw[j]], -2048, 2047) & 0xfff,
+				       vfe->base + VFE_0_CCM_COEFF_n(n++));
+	for (i = 0; i < 3; i++) {
+		s64 sum = 0;
+		s32 off;
+
+		for (j = 0; j < 3; j++)
+			sum += (s64)pix_ccm[3 * hw[i] + j] * gain[j];
+		/* -black * sum / 128 / 128, in the matrix's input scale */
+		off = -div_s64(sum * vfe32_colour.black, 128 * 128);
+		off = pix_off_shift >= 0 ? off >> pix_off_shift : off << -pix_off_shift;
+		writel_relaxed(clamp(off, -1024, 1023) & 0x7ff, vfe->base + VFE_0_CCM_OFFSET_n(i));
+	}
+	writel_relaxed(0, vfe->base + VFE_0_CCM_Q);
+
+	for (i = 0; i < ARRAY_SIZE(vfe32_color_conv); i++) {
+		c = vfe32_color_conv[i];
+		/* a and c scale Cb and Cr as a whole: two signed 12-bit values each */
+		if (i == 4 || i == 6) {
+			s32 lo = sign_extend32(c, 11), hi = sign_extend32(c >> 16, 11);
+
+			lo = clamp(lo * (s32)vfe32_colour.saturation / 128, -2048, 2047);
+			hi = clamp(hi * (s32)vfe32_colour.saturation / 128, -2048, 2047);
+			c = (lo & 0xfff) | (hi & 0xfff) << 16;
+		}
+		writel_relaxed(c, vfe->base + VFE_0_COLOR_CONV_n(i));
+	}
+}
+
 static void vfe_set_module_cfg(struct vfe_device *vfe, u8 enable)
 {
 	u32 val = VFE_0_MODULE_CFG_DEMUX | VFE_0_MODULE_CFG_DEMOSAIC |
 		  VFE_0_MODULE_CFG_CROP | VFE_0_MODULE_CFG_MAIN_SCALER |
-		  VFE_0_MODULE_CFG_RGB_LUT | VFE_0_MODULE_CFG_COLOR_CONV |
-		  VFE_0_MODULE_CFG_CHROMA_SUBS;
-	unsigned int i;
+		  VFE_0_MODULE_CFG_WB | VFE_0_MODULE_CFG_CCM | VFE_0_MODULE_CFG_RGB_LUT |
+		  VFE_0_MODULE_CFG_COLOR_CONV | VFE_0_MODULE_CFG_CHROMA_SUBS;
 
 	if (!enable) {
 		writel_relaxed(0, vfe->base + VFE_0_MODULE_CFG);
@@ -808,8 +848,7 @@ static void vfe_set_module_cfg(struct vfe_device *vfe, u8 enable)
 
 	vfe_set_demosaic_cfg(vfe);
 	vfe_set_rgb_lut_cfg(vfe);
-	for (i = 0; i < ARRAY_SIZE(vfe32_color_conv); i++)
-		writel_relaxed(vfe32_color_conv[i], vfe->base + VFE_0_COLOR_CONV_n(i));
+	vfe32_apply_colour(vfe);
 	/* 4:2:0, no cositing, no crop */
 	writel_relaxed(0x30, vfe->base + VFE_0_CHROMA_SUBS_CFG);
 	writel_relaxed(0, vfe->base + VFE_0_CHROMA_SUBS_H_CROP);
@@ -897,6 +936,63 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 			vfe->isr_ops.wm_done(vfe, i);
 
 	return IRQ_HANDLED;
+}
+
+static int vfe32_s_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct vfe_line *line = container_of(ctrl->handler, struct vfe_line, ctrls);
+	struct vfe_device *vfe = to_vfe(line);
+	unsigned long flags;
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+
+	switch (ctrl->id) {
+	case V4L2_CID_RED_BALANCE:
+		vfe32_colour.r_gain = ctrl->val;
+		break;
+	case V4L2_CID_BLUE_BALANCE:
+		vfe32_colour.b_gain = ctrl->val;
+		break;
+	case V4L2_CID_BLACK_LEVEL:
+		vfe32_colour.black = ctrl->val;
+		break;
+	case V4L2_CID_SATURATION:
+		vfe32_colour.saturation = ctrl->val;
+		break;
+	}
+
+	/* while streaming, from the next frame on */
+	if (line->output.state > VFE_OUTPUT_RESERVED) {
+		vfe32_apply_colour(vfe);
+		vfe_reg_update(vfe, VFE_LINE_PIX);
+	}
+
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+
+	return 0;
+}
+
+static const struct v4l2_ctrl_ops vfe32_ctrl_ops = {
+	.s_ctrl = vfe32_s_ctrl,
+};
+
+static int vfe_32_init_pix_ctrls(struct vfe_line *line)
+{
+	struct v4l2_ctrl_handler *hdl = &line->ctrls;
+
+	v4l2_ctrl_handler_init(hdl, 4);
+	v4l2_ctrl_new_std(hdl, &vfe32_ctrl_ops, V4L2_CID_RED_BALANCE, 0, 511, 1, 128);
+	v4l2_ctrl_new_std(hdl, &vfe32_ctrl_ops, V4L2_CID_BLUE_BALANCE, 0, 511, 1, 128);
+	v4l2_ctrl_new_std(hdl, &vfe32_ctrl_ops, V4L2_CID_BLACK_LEVEL, 0, 255, 1, 16);
+	v4l2_ctrl_new_std(hdl, &vfe32_ctrl_ops, V4L2_CID_SATURATION, 0, 255, 1, 128);
+	if (hdl->error) {
+		int ret = hdl->error;
+
+		v4l2_ctrl_handler_free(hdl);
+		return ret;
+	}
+
+	return 0;
 }
 
 /*
@@ -995,6 +1091,7 @@ static void vfe_subdev_init(struct device *dev, struct vfe_device *vfe)
 const struct vfe_hw_ops vfe_ops_32 = {
 	.global_reset = vfe_global_reset,
 	.hw_version = vfe_hw_version,
+	.init_pix_ctrls = vfe_32_init_pix_ctrls,
 	.isr_read = vfe_isr_read,
 	.isr = vfe_isr,
 	.pm_domain_off = vfe_32_pm_domain_off,

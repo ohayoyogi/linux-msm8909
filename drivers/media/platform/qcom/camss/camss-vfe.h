@@ -12,6 +12,7 @@
 
 #include <linux/clk.h>
 #include <linux/spinlock_types.h>
+#include <media/v4l2-ctrls.h>
 #include <media/media-entity.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-subdev.h>
@@ -97,6 +98,8 @@ struct vfe_line {
 	/* Sink pad formats, when they differ from the output ones (Bayer in, YUV out) */
 	const struct camss_format_info *sink_formats;
 	unsigned int nsink_formats;
+	/* Processing controls of a pixel path, if its backend has any */
+	struct v4l2_ctrl_handler ctrls;
 };
 
 struct vfe_device;
@@ -113,6 +116,7 @@ struct vfe_hw_ops {
 	void (*reg_update_clear)(struct vfe_device *vfe,
 				 enum vfe_line_id line_id);
 	void (*subdev_init)(struct device *dev, struct vfe_device *vfe);
+	int (*init_pix_ctrls)(struct vfe_line *line);
 	int (*vfe_disable)(struct vfe_line *line);
 	int (*vfe_enable)(struct vfe_line *line);
 	int (*vfe_halt)(struct vfe_device *vfe);
