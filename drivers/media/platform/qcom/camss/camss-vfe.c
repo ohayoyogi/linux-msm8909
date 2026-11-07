@@ -19,6 +19,7 @@
 #include <linux/spinlock_types.h>
 #include <linux/spinlock.h>
 #include <media/media-entity.h>
+#include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-subdev.h>
 
@@ -252,6 +253,38 @@ static const struct camss_format_info formats_pix_8x96[] = {
 	  PER_PLANE_DATA(0, 1, 1, 1, 1, 16) },
 };
 
+/*
+ * VFE32's pixel path takes Bayer from the sensor and writes processed NV12/NV21. The
+ * source pad describes the memory format with the camss YUV 4:2:0 convention.
+ */
+static const struct camss_format_info formats_pix_8909[] = {
+	{ MEDIA_BUS_FMT_YUYV8_1_5X8, 8, V4L2_PIX_FMT_NV12, 1,
+	  PER_PLANE_DATA(0, 1, 1, 2, 3, 8) },
+	{ MEDIA_BUS_FMT_YUYV8_1_5X8, 8, V4L2_PIX_FMT_NV21, 1,
+	  PER_PLANE_DATA(0, 1, 1, 2, 3, 8) },
+};
+
+static const struct camss_format_info formats_pix_sink_8909[] = {
+	{ MEDIA_BUS_FMT_SBGGR10_1X10, 10, V4L2_PIX_FMT_SBGGR10P, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 10) },
+	{ MEDIA_BUS_FMT_SGBRG10_1X10, 10, V4L2_PIX_FMT_SGBRG10P, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 10) },
+	{ MEDIA_BUS_FMT_SGRBG10_1X10, 10, V4L2_PIX_FMT_SGRBG10P, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 10) },
+	{ MEDIA_BUS_FMT_SRGGB10_1X10, 10, V4L2_PIX_FMT_SRGGB10P, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 10) },
+};
+
+const struct camss_formats vfe_formats_pix_8909 = {
+	.nformats = ARRAY_SIZE(formats_pix_8909),
+	.formats = formats_pix_8909
+};
+
+const struct camss_formats vfe_formats_pix_sink_8909 = {
+	.nformats = ARRAY_SIZE(formats_pix_sink_8909),
+	.formats = formats_pix_sink_8909
+};
+
 const struct camss_formats vfe_formats_rdi_8x16 = {
 	.nformats = ARRAY_SIZE(formats_rdi_8x16),
 	.formats = formats_rdi_8x16
@@ -287,6 +320,10 @@ static u32 vfe_src_pad_code(struct vfe_line *line, u32 sink_code,
 			    unsigned int index, u32 src_req_code)
 {
 	struct vfe_device *vfe = to_vfe(line);
+
+	/* Bayer in, processed YUV out */
+	if (line->sink_formats != line->formats)
+		return index ? 0 : line->formats[0].code;
 
 	switch (vfe->camss->res->version) {
 	case CAMSS_8x16:
@@ -939,6 +976,33 @@ static bool vfe_check_clock_levels(struct camss_clock *clock)
 }
 
 /*
+ * vfe_pix_rate - Pixel rate that the pixel path has to keep up with
+ * @line: VFE line
+ * @pixel_clock: the sensor's pixel rate
+ *
+ * The sensor's pixel rate counts its horizontal blanking too, during which nothing
+ * arrives: scale it to the active part of the line when the sensor tells its blanking.
+ */
+static u64 vfe_pix_rate(struct vfe_line *line, u64 pixel_clock)
+{
+	u32 width = line->fmt[MSM_VFE_PAD_SINK].width;
+	struct media_pad *sensor_pad;
+	struct v4l2_subdev *sensor;
+	struct v4l2_ctrl *hblank;
+
+	sensor_pad = camss_find_sensor_pad(&line->subdev.entity);
+	if (!sensor_pad || !width)
+		return pixel_clock;
+
+	sensor = media_entity_to_v4l2_subdev(sensor_pad->entity);
+	hblank = v4l2_ctrl_find(sensor->ctrl_handler, V4L2_CID_HBLANK);
+	if (!hblank)
+		return pixel_clock;
+
+	return div_u64(pixel_clock * width, width + v4l2_ctrl_g_ctrl(hblank));
+}
+
+/*
  * vfe_set_clock_rates - Calculate and set clock rates on VFE module
  * @vfe: VFE device
  *
@@ -970,7 +1034,7 @@ static int vfe_set_clock_rates(struct vfe_device *vfe)
 				u8 bpp;
 
 				if (j == VFE_LINE_PIX) {
-					tmp = pixel_clock[j];
+					tmp = vfe_pix_rate(&vfe->line[j], pixel_clock[j]);
 				} else {
 					struct vfe_line *l = &vfe->line[j];
 
@@ -1051,7 +1115,7 @@ static int vfe_check_clock_rates(struct vfe_device *vfe)
 				u8 bpp;
 
 				if (j == VFE_LINE_PIX) {
-					tmp = pixel_clock[j];
+					tmp = vfe_pix_rate(&vfe->line[j], pixel_clock[j]);
 				} else {
 					struct vfe_line *l = &vfe->line[j];
 
@@ -1343,13 +1407,14 @@ static void vfe_try_format(struct vfe_line *line,
 	case MSM_VFE_PAD_SINK:
 		/* Set format on sink pad */
 
-		for (i = 0; i < line->nformats; i++)
-			if (fmt->code == line->formats[i].code)
+		for (i = 0; i < line->nsink_formats; i++)
+			if (fmt->code == line->sink_formats[i].code)
 				break;
 
-		/* If not found, use UYVY as default */
-		if (i >= line->nformats)
-			fmt->code = MEDIA_BUS_FMT_UYVY8_1X16;
+		/* If not found, use UYVY (or the first Bayer format) as default */
+		if (i >= line->nsink_formats)
+			fmt->code = line->sink_formats != line->formats ?
+				    line->sink_formats[0].code : MEDIA_BUS_FMT_UYVY8_1X16;
 
 		fmt->width = clamp_t(u32, fmt->width, 1, 8191);
 		fmt->height = clamp_t(u32, fmt->height, 1, 8191);
@@ -1480,10 +1545,10 @@ static int vfe_enum_mbus_code(struct v4l2_subdev *sd,
 	struct vfe_line *line = v4l2_get_subdevdata(sd);
 
 	if (code->pad == MSM_VFE_PAD_SINK) {
-		if (code->index >= line->nformats)
+		if (code->index >= line->nsink_formats)
 			return -EINVAL;
 
-		code->code = line->formats[code->index].code;
+		code->code = line->sink_formats[code->index].code;
 	} else {
 		struct v4l2_mbus_framefmt *sink_fmt;
 
@@ -1924,6 +1989,14 @@ int msm_vfe_subdev_init(struct camss *camss, struct vfe_device *vfe,
 		} else {
 			l->nformats = res->vfe.formats_rdi->nformats;
 			l->formats = res->vfe.formats_rdi->formats;
+		}
+
+		if (i == VFE_LINE_PIX && res->vfe.formats_pix_sink) {
+			l->nsink_formats = res->vfe.formats_pix_sink->nformats;
+			l->sink_formats = res->vfe.formats_pix_sink->formats;
+		} else {
+			l->nsink_formats = l->nformats;
+			l->sink_formats = l->formats;
 		}
 	}
 

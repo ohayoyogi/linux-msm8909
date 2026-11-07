@@ -3,7 +3,8 @@
  * camss-vfe-32.c
  *
  * Qualcomm MSM Camera Subsystem - VFE (Video Front End) Module v3.2 (VFE32), as found
- * in MSM8909 and MSM8x10. Only the RDI (raw dump) paths are supported.
+ * in MSM8909 and MSM8x10: the RDI (raw dump) paths and a Bayer pixel path, which
+ * demosaics the sensor's data and writes NV12/NV21 through the encoder output.
  *
  * Register usage from msm_isp32.c in Qualcomm's camera_v2 driver:
  * Copyright (c) 2013-2015, The Linux Foundation. All rights reserved.
@@ -12,6 +13,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/module.h>
 
 #include "camss.h"
 #include "camss-vfe.h"
@@ -25,12 +27,27 @@
 #define VFE_0_CGC_OVERRIDE		0x00c
 #define VFE_0_CGC_OVERRIDE_ALL		0x07ffffff
 
+#define VFE_0_MODULE_CFG		0x010
+#define VFE_0_MODULE_CFG_DEMUX		BIT(2)
+#define VFE_0_MODULE_CFG_DEMOSAIC	BIT(4)
+#define VFE_0_MODULE_CFG_CROP		BIT(10)
+#define VFE_0_MODULE_CFG_MAIN_SCALER	BIT(11)
+#define VFE_0_MODULE_CFG_RGB_LUT	BIT(15)
+#define VFE_0_MODULE_CFG_COLOR_CONV	BIT(18)
+#define VFE_0_MODULE_CFG_CHROMA_SUBS	BIT(23)
+
+#define VFE_0_CORE_CFG			0x014
+
 #define VFE_0_IRQ_CMD			0x018
 #define VFE_0_IRQ_CMD_GLOBAL_CLEAR	BIT(0)
 
 #define VFE_0_IRQ_MASK_0		0x01c
+#define VFE_0_IRQ_MASK_0_CAMIF_SOF			BIT(0)
+#define VFE_0_IRQ_MASK_0_PIX_REG_UPDATE			BIT(5)
+#define VFE_0_IRQ_MASK_0_IMAGE_COMPOSITE_DONE_n(n)	BIT((n) + 21)
 #define VFE_0_IRQ_MASK_0_IMAGE_MASTER_n_PING_PONG(n)	BIT((n) + 6)
 #define VFE_0_IRQ_MASK_1		0x020
+#define VFE_0_IRQ_MASK_1_CAMIF_ERROR			BIT(0)
 #define VFE_0_IRQ_MASK_1_VIOLATION			BIT(7)
 #define VFE_0_IRQ_MASK_1_IMAGE_MASTER_OVERFLOW		GENMASK(14, 8)
 #define VFE_0_IRQ_MASK_1_RESET_ACK			BIT(23)
@@ -41,14 +58,20 @@
 #define VFE_0_IRQ_CLEAR_1		0x028
 
 #define VFE_0_IRQ_STATUS_0		0x02c
+#define VFE_0_IRQ_STATUS_0_CAMIF_SOF			BIT(0)
+#define VFE_0_IRQ_STATUS_0_PIX_REG_UPDATE		BIT(5)
+#define VFE_0_IRQ_STATUS_0_IMAGE_COMPOSITE_DONE_n(n)	BIT((n) + 21)
 #define VFE_0_IRQ_STATUS_0_IMAGE_MASTER_n_PING_PONG(n)	BIT((n) + 6)
 #define VFE_0_IRQ_STATUS_1		0x030
+#define VFE_0_IRQ_STATUS_1_CAMIF_ERROR			BIT(0)
 #define VFE_0_IRQ_STATUS_1_VIOLATION			BIT(7)
 #define VFE_0_IRQ_STATUS_1_IMAGE_MASTER_OVERFLOW	GENMASK(14, 8)
 #define VFE_0_IRQ_STATUS_1_RESET_ACK			BIT(23)
 #define VFE_0_IRQ_STATUS_1_HALT_ACK			BIT(24)
 /* RDI start of frame, which is also when its register update takes effect */
 #define VFE_0_IRQ_STATUS_1_RDIn_SOF(n)			BIT((n) + 26)
+
+#define VFE_0_IRQ_COMPOSITE_MASK_0	0x034
 
 #define VFE_0_BUS_CMD			0x038
 #define VFE_0_BUS_CMD_Mx_RLD_CMD(x)	BIT(x)
@@ -59,6 +82,10 @@
 #define VFE_0_BUS_XBAR_CFG_x(x)		(0x40 + 0x4 * ((x) / 4))
 #define VFE_0_BUS_XBAR_CFG_x_SHIFT(x)	(((x) % 4) * 8)
 #define VFE_0_BUS_XBAR_CFG_RDIn(n)	(0xa0 + 0x20 * (n))
+/* Encoder output: Y, and the interleaved chroma pair (swapped for NV12) */
+#define VFE_0_BUS_XBAR_CFG_ENC_Y	0x00
+#define VFE_0_BUS_XBAR_CFG_ENC_CBCR	0x1a
+#define VFE_0_BUS_XBAR_CFG_ENC_CRCB	0x02
 
 #define VFE_0_BUS_IMAGE_MASTER_n_WR_CFG(n)		(0x04c + 0x18 * (n))
 #define VFE_0_BUS_IMAGE_MASTER_n_WR_CFG_WR_PATH		BIT(0)
@@ -74,8 +101,74 @@
 #define VFE_0_AXI_HALT_CMD		0x1d8
 #define VFE_0_AXI_HALT_STATUS		0x1dc
 
+#define VFE_0_CAMIF_CMD			0x1e0
+#define VFE_0_CAMIF_CMD_STOP_FRAME_BOUNDARY	0x0
+#define VFE_0_CAMIF_CMD_START		0x1
+#define VFE_0_CAMIF_CMD_CLEAR		0x4
+#define VFE_0_CAMIF_CFG			0x1e4
+#define VFE_0_CAMIF_CFG_VFE_OUTPUT_EN	BIT(6)
+#define VFE_0_CAMIF_CFG_BUS_OUTPUT_EN	BIT(7)
+#define VFE_0_CAMIF_FRAME_CFG		0x1ec
+#define VFE_0_CAMIF_WINDOW_WIDTH_CFG	0x1f0
+#define VFE_0_CAMIF_WINDOW_HEIGHT_CFG	0x1f4
+#define VFE_0_CAMIF_EPOCH_IRQ		0x200
+#define VFE_0_CAMIF_STATUS		0x204
+
 #define VFE_0_REG_UPDATE		0x260
+#define VFE_0_REG_UPDATE_PIX		BIT(0)
 #define VFE_0_REG_UPDATE_RDIn(n)	BIT(1 + (n))
+#define VFE_0_REG_UPDATE_LINE(n)	((n) == VFE_LINE_PIX ? VFE_0_REG_UPDATE_PIX : \
+					 VFE_0_REG_UPDATE_RDIn(n))
+
+/* Pixel path processing blocks, as programmed by the stock ISP32 library */
+#define VFE_0_DEMUX_CFG			0x284
+#define VFE_0_DEMUX_GAIN_0		0x288
+#define VFE_0_DEMUX_GAIN_1		0x28c
+#define VFE_0_DEMUX_EVEN_CFG		0x290
+#define VFE_0_DEMUX_ODD_CFG		0x294
+#define VFE_0_DEMOSAIC_CFG		0x298
+/* the demosaic's own bits, and the BPC, BCC and ABF enables, of the shared word */
+#define VFE_0_DEMOSAIC_CFG_CLEAR	(0xc0010110 | BIT(0) | BIT(1) | BIT(3))
+#define VFE_0_DEMOSAIC_WB_GAIN_0	0x61c
+#define VFE_0_DEMOSAIC_WB_GAIN_1	0x620
+#define VFE_0_DEMOSAIC_INTERP_n(n)	(0x624 + 4 * (n))
+#define VFE_0_DEMOSAIC_BLEND_0		0x66c
+#define VFE_0_DEMOSAIC_BLEND_1		0x670
+#define VFE_0_CHROMA_UPSAMPLE_CFG	0x35c
+#define VFE_0_CROP_WIDTH_CFG		0x360
+#define VFE_0_CROP_HEIGHT_CFG		0x364
+#define VFE_0_SCALE_CFG			0x368
+#define VFE_0_SCALE_H_IMAGE_SIZE	0x36c
+#define VFE_0_SCALE_H_PHASE		0x370
+#define VFE_0_SCALE_H_STRIPE		0x374
+#define VFE_0_SCALE_V_IMAGE_SIZE	0x378
+#define VFE_0_SCALE_V_PHASE		0x37c
+#define VFE_0_SCALE_V_STRIPE		0x380
+#define VFE_0_RGB_LUT_BANK_SEL		0x3bc
+#define VFE_0_COLOR_CONV_n(n)		(0x3c4 + 4 * (n))
+#define VFE_0_CHROMA_SUBS_CFG		0x4f8
+#define VFE_0_CHROMA_SUBS_H_CROP	0x4fc
+#define VFE_0_CHROMA_SUBS_V_CROP	0x500
+#define VFE_0_ENC_Y_FRAMEDROP_PERIOD	0x504
+#define VFE_0_ENC_C_FRAMEDROP_PERIOD	0x508
+#define VFE_0_ENC_Y_FRAMEDROP_PATTERN	0x50c
+#define VFE_0_ENC_C_FRAMEDROP_PATTERN	0x510
+#define VFE_0_CLAMP_ENC_MAX		0x524
+#define VFE_0_CLAMP_ENC_MIN		0x528
+#define VFE_0_REALIGN_BUF_CFG		0x52c
+#define VFE_0_STATS_CFG			0x530
+
+#define VFE_0_DMI_CFG			0x598
+#define VFE_0_DMI_CFG_DEFAULT		0x100
+#define VFE_0_DMI_ADDR			0x59c
+#define VFE_0_DMI_DATA_LO		0x5a4
+/* RGB LUT RAMs, bank 0, for channels 0..2 */
+#define VFE_0_DMI_RGB_LUT_CHn_BANK0(n)	(8 + 2 * (n))
+#define VFE_0_RGB_LUT_ENTRIES		64
+
+#define VFE_0_IO_FORMAT_CFG		0x6f8
+#define VFE_0_IO_FORMAT_CFG_PIX_BPP_MASK	GENMASK(13, 12)
+#define VFE_0_IO_FORMAT_CFG_PIX_BPP_10	(1 << 12)
 
 #define VFE_0_BUS_QOS			0x600
 #define VFE_0_BUS_QOS_CFG		0x9aaaaaaa
@@ -113,6 +206,31 @@ static const struct { u32 reg, val; } vfe32_qos[] = {
 /* 792 words of UB shared by the write masters; three RDIs get a third each */
 #define VFE32_UB_SIZE			792
 #define VFE32_UB_SIZE_RDI		(VFE32_UB_SIZE / 3 - 1)
+/* The pixel path runs alone and splits it by plane size, as the stock driver does */
+#define VFE32_UB_SIZE_PIX_Y		506
+#define VFE32_UB_SIZE_PIX_C		(VFE32_UB_SIZE - VFE32_UB_SIZE_PIX_Y - 1)
+
+/*
+ * Rendering of the pixel path, until there are controls for it: black level (of an
+ * 8-bit full scale), white balance gains (1/128) for the R and B channels, and the
+ * transfer curve (0 linear, 1 sRGB). They apply on the next stream start. The black
+ * level and gains are folded into the per-channel RGB LUTs.
+ */
+static unsigned int pix_black = 4;
+module_param(pix_black, uint, 0644);
+MODULE_PARM_DESC(pix_black, "VFE32 pixel path black level (8-bit scale)");
+static unsigned int pix_wb_r = 128;
+module_param(pix_wb_r, uint, 0644);
+MODULE_PARM_DESC(pix_wb_r, "VFE32 pixel path red gain (128 = 1.0)");
+static unsigned int pix_wb_b = 128;
+module_param(pix_wb_b, uint, 0644);
+MODULE_PARM_DESC(pix_wb_b, "VFE32 pixel path blue gain (128 = 1.0)");
+static unsigned int pix_gamma = 1;
+module_param(pix_gamma, uint, 0644);
+MODULE_PARM_DESC(pix_gamma, "VFE32 pixel path transfer curve (0 linear, 1 sRGB)");
+static unsigned int pix_lut_map = 0x021;
+module_param(pix_lut_map, uint, 0644);
+MODULE_PARM_DESC(pix_lut_map, "VFE32 RGB LUT channel order, nibbles ch2..ch0 (0 R, 1 G, 2 B)");
 
 static u16 vfe_get_ub_size(u8 vfe_id)
 {
@@ -200,6 +318,12 @@ static void vfe_wm_line_based(struct vfe_device *vfe, u32 wm,
 		u16 width = pix->width, height = pix->height;
 		u16 bytesperline = pix->plane_fmt[0].bytesperline, wpl;
 
+		/* the chroma plane of NV12/NV21 has the same line length and half the lines */
+		if (plane)
+			height /= 2;
+
+		vfe_wm_frame_based(vfe, wm, 0);
+
 		wpl = vfe_word_per_line(pix->pixelformat, width);
 
 		reg = height - 1;
@@ -218,15 +342,33 @@ static void vfe_wm_line_based(struct vfe_device *vfe, u32 wm,
 	}
 }
 
-/* VFE32 drops frames per output stream, not per write master: nothing to do here */
+static bool vfe_wm_is_pix(struct vfe_device *vfe, u8 wm)
+{
+	return vfe->wm_output_map[wm] == VFE_LINE_PIX;
+}
+
+/* VFE32 drops frames per output stream, not per write master: see the pattern */
 static void vfe_wm_set_framedrop_period(struct vfe_device *vfe, u8 wm, u8 per)
 {
 }
 
-/* See vfe32_wm_state */
+/*
+ * The encoder output has a frame drop for its Y and chroma streams. The gen1 helpers'
+ * patterns only matter here for being zero (out of buffers) or not, so either keep
+ * every frame or drop them all. The RDI write masters have none: see vfe32_wm_state.
+ */
 static void vfe_wm_set_framedrop_pattern(struct vfe_device *vfe, u8 wm, u32 pattern)
 {
-	vfe32_wm_state[wm].dropping = !pattern;
+	if (vfe_wm_is_pix(vfe, wm)) {
+		pattern = pattern ? 1 : 0;
+		writel_relaxed(0, vfe->base + VFE_0_ENC_Y_FRAMEDROP_PERIOD);
+		writel_relaxed(0, vfe->base + VFE_0_ENC_C_FRAMEDROP_PERIOD);
+		writel_relaxed(pattern, vfe->base + VFE_0_ENC_Y_FRAMEDROP_PATTERN);
+		writel_relaxed(pattern, vfe->base + VFE_0_ENC_C_FRAMEDROP_PATTERN);
+		vfe32_wm_state[wm].dropping = false;
+	} else {
+		vfe32_wm_state[wm].dropping = !pattern;
+	}
 	vfe_wm_update_write_path(vfe, wm);
 }
 
@@ -236,6 +378,16 @@ static void vfe_wm_set_subsample(struct vfe_device *vfe, u8 wm)
 
 static void vfe_wm_set_ub_cfg(struct vfe_device *vfe, u8 wm, u16 offset, u16 depth)
 {
+	if (vfe_wm_is_pix(vfe, wm)) {
+		if (wm == vfe->line[VFE_LINE_PIX].output.wm_idx[0]) {
+			offset = 0;
+			depth = VFE32_UB_SIZE_PIX_Y - 1;
+		} else {
+			offset = VFE32_UB_SIZE_PIX_Y;
+			depth = VFE32_UB_SIZE_PIX_C - 1;
+		}
+	}
+
 	writel_relaxed(offset << 16 | depth,
 		       vfe->base + VFE_0_BUS_IMAGE_MASTER_n_WR_UB_CFG(wm));
 }
@@ -321,7 +473,7 @@ static void vfe_set_rdi_cid(struct vfe_device *vfe, enum vfe_line_id id, u8 cid)
 
 static void vfe_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
 {
-	vfe->reg_update |= VFE_0_REG_UPDATE_RDIn(line_id);
+	vfe->reg_update |= VFE_0_REG_UPDATE_LINE(line_id);
 	wmb();
 	writel_relaxed(vfe->reg_update, vfe->base + VFE_0_REG_UPDATE);
 	wmb();
@@ -329,7 +481,7 @@ static void vfe_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
 
 static inline void vfe_reg_update_clear(struct vfe_device *vfe, enum vfe_line_id line_id)
 {
-	vfe->reg_update &= ~VFE_0_REG_UPDATE_RDIn(line_id);
+	vfe->reg_update &= ~VFE_0_REG_UPDATE_LINE(line_id);
 }
 
 static void vfe_enable_irq_wm_line(struct vfe_device *vfe, u8 wm,
@@ -350,6 +502,24 @@ static void vfe_enable_irq_wm_line(struct vfe_device *vfe, u8 wm,
 static void vfe_enable_irq_pix_line(struct vfe_device *vfe, u8 comp,
 				    enum vfe_line_id line_id, u8 enable)
 {
+	struct vfe_output *output = &vfe->line[line_id].output;
+	u32 irq_en0 = VFE_0_IRQ_MASK_0_CAMIF_SOF | VFE_0_IRQ_MASK_0_PIX_REG_UPDATE |
+		      VFE_0_IRQ_MASK_0_IMAGE_COMPOSITE_DONE_n(comp);
+	u32 comp_mask = 0;
+	unsigned int i;
+
+	for (i = 0; i < output->wm_num; i++)
+		comp_mask |= BIT(output->wm_idx[i]);
+
+	vfe_reg_clr(vfe, VFE_0_IRQ_COMPOSITE_MASK_0, 0x7f << (8 * comp));
+	if (enable) {
+		vfe_reg_set(vfe, VFE_0_IRQ_COMPOSITE_MASK_0, comp_mask << (8 * comp));
+		vfe_reg_set(vfe, VFE_0_IRQ_MASK_0, irq_en0);
+		vfe_reg_set(vfe, VFE_0_IRQ_MASK_1, VFE_0_IRQ_MASK_1_CAMIF_ERROR);
+	} else {
+		vfe_reg_clr(vfe, VFE_0_IRQ_MASK_0, irq_en0);
+		vfe_reg_clr(vfe, VFE_0_IRQ_MASK_1, VFE_0_IRQ_MASK_1_CAMIF_ERROR);
+	}
 }
 
 static void vfe_enable_irq_common(struct vfe_device *vfe)
@@ -371,18 +541,285 @@ static void vfe_set_qos(struct vfe_device *vfe)
 		writel_relaxed(VBIF_CLKON_FORCE_ON, vfe32_vbif + VBIF_CLKON);
 }
 
-/* The pixel path is not supported: these are only here for the gen1 helpers */
 static void vfe_set_ds(struct vfe_device *vfe) { }
+/* vfe_set_qos() overrides the clock gating of every block */
 static void vfe_set_cgc_override(struct vfe_device *vfe, u8 wm, u8 enable) { }
-static void vfe_set_xbar_cfg(struct vfe_device *vfe, struct vfe_output *output, u8 enable) { }
+/* The realignment buffer is only for YUV input */
 static void vfe_set_realign_cfg(struct vfe_device *vfe, struct vfe_line *line, u8 enable) { }
-static void vfe_set_demux_cfg(struct vfe_device *vfe, struct vfe_line *line) { }
-static void vfe_set_scale_cfg(struct vfe_device *vfe, struct vfe_line *line) { }
-static void vfe_set_crop_cfg(struct vfe_device *vfe, struct vfe_line *line) { }
-static void vfe_set_clamp_cfg(struct vfe_device *vfe) { }
-static void vfe_set_camif_cfg(struct vfe_device *vfe, struct vfe_line *line) { }
-static void vfe_set_camif_cmd(struct vfe_device *vfe, u8 enable) { }
-static void vfe_set_module_cfg(struct vfe_device *vfe, u8 enable) { }
+
+static void vfe_set_xbar_cfg(struct vfe_device *vfe, struct vfe_output *output, u8 enable)
+{
+	struct vfe_line *line = container_of(output, struct vfe_line, output);
+	u32 pixelformat = line->video_out.active_fmt.fmt.pix_mp.pixelformat;
+	unsigned int i;
+
+	for (i = 0; i < output->wm_num; i++) {
+		u8 wm = output->wm_idx[i];
+		u32 sel = VFE_0_BUS_XBAR_CFG_ENC_Y;
+
+		if (i == 1)
+			sel = pixelformat == V4L2_PIX_FMT_NV21 ? VFE_0_BUS_XBAR_CFG_ENC_CRCB :
+								 VFE_0_BUS_XBAR_CFG_ENC_CBCR;
+
+		vfe_reg_clr(vfe, VFE_0_BUS_XBAR_CFG_x(wm),
+			    0xff << VFE_0_BUS_XBAR_CFG_x_SHIFT(wm));
+		if (enable)
+			vfe_reg_set(vfe, VFE_0_BUS_XBAR_CFG_x(wm),
+				    sel << VFE_0_BUS_XBAR_CFG_x_SHIFT(wm));
+	}
+}
+
+/* Bayer order of the sink format: the core's pixel pattern, and the demux's line selectors */
+static const struct {
+	u32 code;
+	u8 pattern;
+	u16 even, odd;
+} vfe32_bayer[] = {
+	{ MEDIA_BUS_FMT_SRGGB10_1X10, 0, 0xc9, 0xac },
+	{ MEDIA_BUS_FMT_SGRBG10_1X10, 1, 0x9c, 0xca },
+	{ MEDIA_BUS_FMT_SBGGR10_1X10, 2, 0xca, 0x9c },
+	{ MEDIA_BUS_FMT_SGBRG10_1X10, 3, 0xac, 0xc9 },
+};
+
+static unsigned int vfe32_bayer_idx(struct vfe_line *line)
+{
+	u32 code = line->fmt[MSM_VFE_PAD_SINK].code;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(vfe32_bayer); i++)
+		if (vfe32_bayer[i].code == code)
+			return i;
+
+	return 2;
+}
+
+static void vfe_set_demux_cfg(struct vfe_device *vfe, struct vfe_line *line)
+{
+	unsigned int b = vfe32_bayer_idx(line);
+
+	writel_relaxed(0x1, vfe->base + VFE_0_DEMUX_CFG);	/* period */
+	/* unity gains (Q7) */
+	writel_relaxed(0x00800080, vfe->base + VFE_0_DEMUX_GAIN_0);
+	writel_relaxed(0x00800080, vfe->base + VFE_0_DEMUX_GAIN_1);
+	writel_relaxed(vfe32_bayer[b].even, vfe->base + VFE_0_DEMUX_EVEN_CFG);
+	writel_relaxed(vfe32_bayer[b].odd, vfe->base + VFE_0_DEMUX_ODD_CFG);
+}
+
+/* Main scaler at 1:1: interpolation resolution 3, phase step 1 << 16 */
+static void vfe_set_scale_cfg(struct vfe_device *vfe, struct vfe_line *line)
+{
+	u32 w = line->fmt[MSM_VFE_PAD_SINK].width;
+	u32 h = line->fmt[MSM_VFE_PAD_SINK].height;
+
+	writel_relaxed(0x3, vfe->base + VFE_0_SCALE_CFG);
+	writel_relaxed(w << 16 | w, vfe->base + VFE_0_SCALE_H_IMAGE_SIZE);
+	writel_relaxed(3 << 20 | 1 << 16, vfe->base + VFE_0_SCALE_H_PHASE);
+	writel_relaxed(0, vfe->base + VFE_0_SCALE_H_STRIPE);
+	writel_relaxed(h << 16 | h, vfe->base + VFE_0_SCALE_V_IMAGE_SIZE);
+	writel_relaxed(3 << 20 | 1 << 16, vfe->base + VFE_0_SCALE_V_PHASE);
+	writel_relaxed(0, vfe->base + VFE_0_SCALE_V_STRIPE);
+}
+
+/* The FOV crop, ahead of the main scaler: the whole frame */
+static void vfe_set_crop_cfg(struct vfe_device *vfe, struct vfe_line *line)
+{
+	u32 w = line->fmt[MSM_VFE_PAD_SINK].width;
+	u32 h = line->fmt[MSM_VFE_PAD_SINK].height;
+
+	writel_relaxed(w - 1, vfe->base + VFE_0_CROP_WIDTH_CFG);
+	writel_relaxed(h - 1, vfe->base + VFE_0_CROP_HEIGHT_CFG);
+}
+
+static void vfe_set_clamp_cfg(struct vfe_device *vfe)
+{
+	writel_relaxed(0x00ffffff, vfe->base + VFE_0_CLAMP_ENC_MAX);
+	writel_relaxed(0, vfe->base + VFE_0_CLAMP_ENC_MIN);
+}
+
+static void vfe_set_camif_cfg(struct vfe_device *vfe, struct vfe_line *line)
+{
+	u32 w = line->fmt[MSM_VFE_PAD_SINK].width;
+	u32 h = line->fmt[MSM_VFE_PAD_SINK].height;
+	u32 reg;
+
+	/* input from CAMIF (not the fetch engine), pixel pattern */
+	writel_relaxed(vfe32_bayer[vfe32_bayer_idx(line)].pattern,
+		       vfe->base + VFE_0_CORE_CFG);
+
+	/* sizes in samples, windows as inclusive first << 16 | last */
+	writel_relaxed(h << 16 | w, vfe->base + VFE_0_CAMIF_FRAME_CFG);
+	writel_relaxed(w - 1, vfe->base + VFE_0_CAMIF_WINDOW_WIDTH_CFG);
+	writel_relaxed(h - 1, vfe->base + VFE_0_CAMIF_WINDOW_HEIGHT_CFG);
+
+	reg = readl_relaxed(vfe->base + VFE_0_IO_FORMAT_CFG);
+	reg &= ~VFE_0_IO_FORMAT_CFG_PIX_BPP_MASK;
+	reg |= VFE_0_IO_FORMAT_CFG_PIX_BPP_10;
+	writel_relaxed(reg, vfe->base + VFE_0_IO_FORMAT_CFG);
+
+	vfe_reg_set(vfe, VFE_0_RDI_CFG_x(0), VFE_0_RDI_CFG_x_MIPI_EN_BITS);
+}
+
+static void vfe_set_camif_cmd(struct vfe_device *vfe, u8 enable)
+{
+	u32 reg;
+
+	if (!enable) {
+		wmb();
+		writel_relaxed(VFE_0_CAMIF_CMD_STOP_FRAME_BOUNDARY, vfe->base + VFE_0_CAMIF_CMD);
+		wmb();
+		return;
+	}
+
+	writel_relaxed(0xa, vfe->base + VFE_0_CAMIF_EPOCH_IRQ);
+	reg = readl_relaxed(vfe->base + VFE_0_CAMIF_CFG);
+	reg &= ~VFE_0_CAMIF_CFG_BUS_OUTPUT_EN;
+	reg |= VFE_0_CAMIF_CFG_VFE_OUTPUT_EN;
+	writel_relaxed(reg, vfe->base + VFE_0_CAMIF_CFG);
+	wmb();
+	writel_relaxed(VFE_0_CAMIF_CMD_CLEAR, vfe->base + VFE_0_CAMIF_CMD);
+	wmb();
+	writel_relaxed(VFE_0_CAMIF_CMD_START, vfe->base + VFE_0_CAMIF_CMD);
+	wmb();
+}
+
+/*
+ * What the demosaic's 18 classifier words do is not documented. They pack a weight
+ * (Q10, bits 9:0), a signed threshold (21:12), an index (28:24) and a flag (31). All
+ * zero is the neutral choice: no weight, no bias, the same for every class.
+ *
+ * The blend goes from full to none between two levels (Q8). The widest ramp, 0..255,
+ * has the slope 32 (32 / (1 - 2 * 0)); the blend's strength is half of its Q6 range.
+ */
+#define VFE32_DEMOSAIC_BLEND_LOW	0
+#define VFE32_DEMOSAIC_BLEND_HIGH	255
+#define VFE32_DEMOSAIC_BLEND_SLOPE	32
+#define VFE32_DEMOSAIC_BLEND_STRENGTH	32
+
+static void vfe_set_demosaic_cfg(struct vfe_device *vfe)
+{
+	unsigned int i;
+
+	vfe_reg_clr(vfe, VFE_0_DEMOSAIC_CFG, VFE_0_DEMOSAIC_CFG_CLEAR);
+	/* unity white balance ratios, for the interpolation's colour difference */
+	writel_relaxed(0x00400080, vfe->base + VFE_0_DEMOSAIC_WB_GAIN_0);
+	writel_relaxed(0x00400080, vfe->base + VFE_0_DEMOSAIC_WB_GAIN_1);
+	for (i = 0; i < 18; i++)
+		writel_relaxed(0, vfe->base + VFE_0_DEMOSAIC_INTERP_n(i));
+	writel_relaxed(VFE32_DEMOSAIC_BLEND_HIGH << 8 | VFE32_DEMOSAIC_BLEND_LOW,
+		       vfe->base + VFE_0_DEMOSAIC_BLEND_0);
+	writel_relaxed(VFE32_DEMOSAIC_BLEND_STRENGTH << 12 | VFE32_DEMOSAIC_BLEND_SLOPE,
+		       vfe->base + VFE_0_DEMOSAIC_BLEND_1);
+}
+
+/* sRGB transfer function, 1024 * f(i / 128) */
+static const u16 vfe32_srgb[129] = {
+	0, 87, 135, 170, 199, 223, 246, 266, 284, 301, 317, 332,
+	347, 360, 373, 386, 398, 410, 421, 432, 442, 452, 462, 472,
+	481, 491, 500, 509, 517, 526, 534, 542, 550, 558, 565, 573,
+	580, 588, 595, 602, 609, 616, 623, 629, 636, 643, 649, 655,
+	662, 668, 674, 680, 686, 692, 698, 703, 709, 715, 720, 726,
+	732, 737, 742, 748, 753, 758, 763, 769, 774, 779, 784, 789,
+	794, 799, 803, 808, 813, 818, 823, 827, 832, 836, 841, 846,
+	850, 855, 859, 863, 868, 872, 877, 881, 885, 889, 894, 898,
+	902, 906, 910, 914, 918, 922, 926, 930, 934, 938, 942, 946,
+	950, 954, 958, 962, 966, 969, 973, 977, 981, 984, 988, 992,
+	995, 999, 1003, 1006, 1010, 1013, 1017, 1020, 1024,
+};
+
+/* The LUT's output (0..256) for an input x of 0..256: black level, gain, transfer curve */
+static u32 vfe32_lut_value(u32 x, u32 gain)
+{
+	u32 black = min(pix_black, 128u), v, i, f;
+
+	if (x <= black)
+		return 0;
+
+	/* linear value, 0..32768 (1 << 15 is full scale) */
+	v = min_t(u32, ((x - black) << 15) / (256 - black) * gain / 128, 1 << 15);
+	if (!pix_gamma)
+		return DIV_ROUND_CLOSEST(v, 128);
+
+	i = v >> 8;
+	f = v & 0xff;
+	if (i >= 128)
+		return 256;
+	v = vfe32_srgb[i] * (256 - f) + vfe32_srgb[i + 1] * f;
+	return DIV_ROUND_CLOSEST(v, 1024);
+}
+
+/*
+ * The RGB LUT has 64 entries for each channel, each the base value of its segment
+ * in bits 7:0 and the step to the next segment's base in bits 15:8, filled through
+ * the DMI port one 16-bit entry at a time.
+ */
+static void vfe_set_rgb_lut_cfg(struct vfe_device *vfe)
+{
+	unsigned int ch, i;
+
+	for (ch = 0; ch < 3; ch++) {
+		u32 colour = (pix_lut_map >> (4 * ch)) & 0xf;
+		u32 gain = colour == 0 ? pix_wb_r : colour == 2 ? pix_wb_b : 128;
+		u32 base = vfe32_lut_value(0, gain), next;
+
+		writel_relaxed(VFE_0_DMI_CFG_DEFAULT | VFE_0_DMI_RGB_LUT_CHn_BANK0(ch),
+			       vfe->base + VFE_0_DMI_CFG);
+		writel_relaxed(0, vfe->base + VFE_0_DMI_ADDR);
+		for (i = 0; i < VFE_0_RGB_LUT_ENTRIES; i++) {
+			next = vfe32_lut_value(4 * (i + 1), gain);
+			base = min(base, 255u);
+			writel_relaxed(base | min(next - base, 255u) << 8,
+				       vfe->base + VFE_0_DMI_DATA_LO);
+			base = next;
+		}
+		writel_relaxed(VFE_0_DMI_CFG_DEFAULT, vfe->base + VFE_0_DMI_CFG);
+		writel_relaxed(0, vfe->base + VFE_0_DMI_ADDR);
+	}
+
+	writel_relaxed(0, vfe->base + VFE_0_RGB_LUT_BANK_SEL);
+}
+
+/*
+ * Full range BT.601 RGB to YCbCr in Q8. With Kr = 0.299 and Kb = 0.114:
+ *   Y  = Kr * R + (1 - Kr - Kb) * G + Kb * B
+ *   Cb = 128 + a * ((B - G) + b * (R - G)), a = 1/2, b = -Kr / (1 - Kb) = -0.3375
+ *   Cr = 128 + c * ((R - G) + d * (B - G)), c = 1/2, d = -Kb / (1 - Kr) = -0.1626
+ * a to d are there twice, for the two signs of their input.
+ */
+#define VFE32_CONV_BOTH(v)		(((v) & 0xfff) << 16 | ((v) & 0xfff))
+static const u32 vfe32_color_conv[] = {
+	77, 150, 29, 0,
+	VFE32_CONV_BOTH(128), VFE32_CONV_BOTH(-86),
+	VFE32_CONV_BOTH(128), VFE32_CONV_BOTH(-42),
+	128 << 16 | 128,
+};
+
+static void vfe_set_module_cfg(struct vfe_device *vfe, u8 enable)
+{
+	u32 val = VFE_0_MODULE_CFG_DEMUX | VFE_0_MODULE_CFG_DEMOSAIC |
+		  VFE_0_MODULE_CFG_CROP | VFE_0_MODULE_CFG_MAIN_SCALER |
+		  VFE_0_MODULE_CFG_RGB_LUT | VFE_0_MODULE_CFG_COLOR_CONV |
+		  VFE_0_MODULE_CFG_CHROMA_SUBS;
+	unsigned int i;
+
+	if (!enable) {
+		writel_relaxed(0, vfe->base + VFE_0_MODULE_CFG);
+		return;
+	}
+
+	vfe_set_demosaic_cfg(vfe);
+	vfe_set_rgb_lut_cfg(vfe);
+	for (i = 0; i < ARRAY_SIZE(vfe32_color_conv); i++)
+		writel_relaxed(vfe32_color_conv[i], vfe->base + VFE_0_COLOR_CONV_n(i));
+	/* 4:2:0, no cositing, no crop */
+	writel_relaxed(0x30, vfe->base + VFE_0_CHROMA_SUBS_CFG);
+	writel_relaxed(0, vfe->base + VFE_0_CHROMA_SUBS_H_CROP);
+	writel_relaxed(0, vfe->base + VFE_0_CHROMA_SUBS_V_CROP);
+	writel_relaxed(0, vfe->base + VFE_0_REALIGN_BUF_CFG);
+	writel_relaxed(0, vfe->base + VFE_0_CHROMA_UPSAMPLE_CFG);
+	writel_relaxed(0, vfe->base + VFE_0_STATS_CFG);
+	wmb();
+	writel_relaxed(val, vfe->base + VFE_0_MODULE_CFG);
+}
 
 static int vfe_camif_wait_for_stop(struct vfe_device *vfe, struct device *dev)
 {
@@ -432,17 +869,59 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 	if (value1 & VFE_0_IRQ_STATUS_1_HALT_ACK)
 		vfe->isr_ops.halt_ack(vfe);
 
+	if (value1 & VFE_0_IRQ_STATUS_1_CAMIF_ERROR)
+		dev_err_ratelimited(vfe->camss->dev, "VFE: CAMIF error, status 0x%08x\n",
+				    readl_relaxed(vfe->base + VFE_0_CAMIF_STATUS));
+
 	for (i = VFE_LINE_RDI0; i <= VFE_LINE_RDI2; i++)
 		if (value1 & VFE_0_IRQ_STATUS_1_RDIn_SOF(i)) {
 			vfe->isr_ops.reg_update(vfe, i);
 			vfe->isr_ops.sof(vfe, i);
 		}
 
+	if (vfe->res->line_num > VFE_LINE_PIX) {
+		if (value0 & VFE_0_IRQ_STATUS_0_PIX_REG_UPDATE)
+			vfe->isr_ops.reg_update(vfe, VFE_LINE_PIX);
+
+		if (value0 & VFE_0_IRQ_STATUS_0_CAMIF_SOF)
+			vfe->isr_ops.sof(vfe, VFE_LINE_PIX);
+
+		if (value0 & VFE_0_IRQ_STATUS_0_IMAGE_COMPOSITE_DONE_n(0))
+			vfe->isr_ops.comp_done(vfe, 0);
+	}
+
+	/* the pixel path's write masters complete through their composite */
 	for (i = 0; i < MSM_VFE_IMAGE_MASTERS_NUM; i++)
-		if (value0 & VFE_0_IRQ_STATUS_0_IMAGE_MASTER_n_PING_PONG(i))
+		if (value0 & VFE_0_IRQ_STATUS_0_IMAGE_MASTER_n_PING_PONG(i) &&
+		    !vfe_wm_is_pix(vfe, i))
 			vfe->isr_ops.wm_done(vfe, i);
 
 	return IRQ_HANDLED;
+}
+
+/*
+ * The pixel path and the RDIs share CAMIF, the UB and the bus: run the pixel path
+ * only on its own.
+ */
+static int vfe_32_enable(struct vfe_line *line)
+{
+	struct vfe_device *vfe = to_vfe(line);
+	bool busy;
+
+	mutex_lock(&vfe->stream_lock);
+	if (line->id == VFE_LINE_PIX)
+		busy = vfe->stream_count;
+	else
+		busy = vfe->res->line_num > VFE_LINE_PIX &&
+		       vfe->line[VFE_LINE_PIX].output.state != VFE_OUTPUT_OFF;
+	mutex_unlock(&vfe->stream_lock);
+
+	if (busy) {
+		dev_err(vfe->camss->dev, "VFE: the pixel path and the RDIs are exclusive\n");
+		return -EBUSY;
+	}
+
+	return vfe_gen1_enable(line);
 }
 
 static void vfe_32_pm_domain_off(struct vfe_device *vfe)
@@ -524,7 +1003,7 @@ const struct vfe_hw_ops vfe_ops_32 = {
 	.reg_update = vfe_reg_update,
 	.subdev_init = vfe_subdev_init,
 	.vfe_disable = vfe_gen1_disable,
-	.vfe_enable = vfe_gen1_enable,
+	.vfe_enable = vfe_32_enable,
 	.vfe_halt = vfe_gen1_halt,
 	.violation_read = vfe_violation_read,
 };

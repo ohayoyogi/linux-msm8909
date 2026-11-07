@@ -174,10 +174,11 @@ static const struct camss_subdev_resources vfe_res_8909[] = {
 		.reg = { "vfe0" },
 		.interrupt = { "vfe0" },
 		.vfe = {
-			.line_num = 3,
+			.line_num = 4,
 			.hw_ops = &vfe_ops_32,
 			.formats_rdi = &vfe_formats_rdi_8x16,
-			.formats_pix = &vfe_formats_pix_8x16
+			.formats_pix = &vfe_formats_pix_8909,
+			.formats_pix_sink = &vfe_formats_pix_sink_8909
 		}
 	}
 };

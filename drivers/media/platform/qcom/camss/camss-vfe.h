@@ -94,6 +94,9 @@ struct vfe_line {
 	struct vfe_output output;
 	const struct camss_format_info *formats;
 	unsigned int nformats;
+	/* Sink pad formats, when they differ from the output ones (Bayer in, YUV out) */
+	const struct camss_format_info *sink_formats;
+	unsigned int nsink_formats;
 };
 
 struct vfe_device;
@@ -141,6 +144,7 @@ struct vfe_subdev_resources {
 	const struct vfe_hw_ops *hw_ops;
 	const struct camss_formats *formats_rdi;
 	const struct camss_formats *formats_pix;
+	const struct camss_formats *formats_pix_sink;
 };
 
 struct vfe_device {
@@ -236,6 +240,8 @@ int vfe_pm_domain_on(struct vfe_device *vfe);
 
 extern const struct camss_formats vfe_formats_rdi_8x16;
 extern const struct camss_formats vfe_formats_pix_8x16;
+extern const struct camss_formats vfe_formats_pix_8909;
+extern const struct camss_formats vfe_formats_pix_sink_8909;
 extern const struct camss_formats vfe_formats_rdi_8x96;
 extern const struct camss_formats vfe_formats_pix_8x96;
 extern const struct camss_formats vfe_formats_rdi_845;
