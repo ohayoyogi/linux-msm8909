@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/supply/qcom,smb1357.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm Summit SMB1357 charger on Kyocera KYF31
+
+maintainers:
+  - ohayoyogi <77435669+ohayoyogi@users.noreply.github.com>
+
+description: |
+  External charger with USBIN VBUS extcon notification. The KYF31 driver uses
+  stock battery charging limits and the PM8916 ratiometric battery thermistor.
+  Cooling states 0, 1, 2, 3 limit charging to 960, 540, 180, 0 mA respectively.
+
+properties:
+  compatible:
+    const: qcom,smb1357
+
+  reg:
+    maxItems: 1
+
+  io-channels:
+    maxItems: 1
+    description: PM8916 VADC battery thermistor channel 0x30.
+
+  io-channel-names:
+    const: batt-therm
+
+  '#cooling-cells':
+    const: 2
+
+required:
+  - compatible
+  - reg
+  - io-channels
+  - io-channel-names
+  - '#cooling-cells'
+
+additionalProperties: false
+
+examples:
+  - |
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        charger@1c {
+            compatible = "qcom,smb1357";
+            reg = <0x1c>;
+            io-channels = <&pm8916_vadc 0x30>;
+            io-channel-names = "batt-therm";
+            #cooling-cells = <2>;
+        };
+    };

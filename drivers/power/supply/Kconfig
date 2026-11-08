@@ -769,13 +769,13 @@ config BATTERY_PM8916_BMS_VM
 	  module will be called pm8916_bms_vm.
 
 config CHARGER_SMB1357
-	tristate "Qualcomm SMB1357 charger status"
-	depends on I2C
+	tristate "Qualcomm SMB1357 KYF31 charger"
+	depends on I2C && IIO && EXTCON && THERMAL
 	select REGMAP_I2C
 	help
-	  Report the state of a Qualcomm (Summit) SMB1357 charger, which charges on
-	  its own: whether a supply is present and the battery charging. Found in
-	  the Kyocera KYF31.
+	  KYF31 charging limits, stock battery thermistor monitoring, USBIN
+	  extcon notification and charger state. Charging stops on ADC errors
+	  and during suspend. USB input defaults to 100 mA.
 
 config CHARGER_PM8916_LBC
 	tristate "Qualcomm PM8916 Linear Battery Charger support"

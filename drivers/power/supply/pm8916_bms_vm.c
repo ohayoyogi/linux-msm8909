@@ -64,7 +64,14 @@ static int pm8916_bms_vm_battery_get_property(struct power_supply *psy,
 	int supplied;
 
 	switch (psp) {
+	case POWER_SUPPLY_PROP_TEMP:
+		return power_supply_get_property_from_supplier(psy, psp, val);
+	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+		val->intval = info->charge_full_design_uah;
+		return 0;
 	case POWER_SUPPLY_PROP_STATUS:
+		if (!power_supply_get_property_from_supplier(psy, psp, val))
+			return 0;
 		supplied = power_supply_am_i_supplied(psy);
 
 		if (supplied < 0 && supplied != -ENODEV)
@@ -109,6 +116,8 @@ static int pm8916_bms_vm_battery_get_property(struct power_supply *psy,
 }
 
 static enum power_supply_property pm8916_bms_vm_battery_properties[] = {
+	POWER_SUPPLY_PROP_TEMP,
+	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_VOLTAGE_OCV,

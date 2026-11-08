@@ -74,6 +74,8 @@
 		voltage-min-design-microvolt = <3400000>;
 		voltage-max-design-microvolt = <4300000>;
 		charge-term-current-microamp = <100000>;
+		constant-charge-current-max-microamp = <960000>;
+		constant-charge-voltage-max-microvolt = <4300000>;
 		ocv-capacity-celsius = <25>;
 		ocv-capacity-table-0 = <4248000 100>,
 					      <4191000 95>,
@@ -313,19 +315,15 @@
 	status = "okay";
 };
 
-/*
- * VBUS goes to the external SMB1357 charger, not to the PM8916 USBIN (the stock DT sets
- * qcom,use-external-charger), so pm8916_usbin never reports a cable, and the PHY does not
- * sense it either. Until there is a driver for the SMB1357, userspace tells the controller
- * through the role switch (echo device > /sys/class/usb_role/.../role).
- */
+/* External charger supplies VBUS state to controller and ULPI PHY. */
 &usb {
 	dr_mode = "peripheral";
-	usb-role-switch;
+	extcon = <&charger>;
 	status = "okay";
 };
 
 &usb_hs_phy {
+	extcon = <&charger>;
 	/* Tuning from the stock qcom,hsusb-otg-phy-init-seq */
 	qcom,init-seq = /bits/ 8 <0x0 0x73>,
 				 <0x1 0x3f>,
@@ -421,6 +419,9 @@
 
 	charger: charger@1c {
 		compatible = "qcom,smb1357";
+		io-channels = <&pm8916_vadc 0x30>;
+		io-channel-names = "batt-therm";
+		#cooling-cells = <2>;
 		reg = <0x1c>;
 	};
 };
@@ -635,5 +636,13 @@
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
+	};
+};
+
+&pm8916_vadc {
+	channel@30 {
+		reg = <0x30>;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <2000>;
 	};
 };
