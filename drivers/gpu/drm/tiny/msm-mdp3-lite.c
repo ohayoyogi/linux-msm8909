@@ -236,8 +236,10 @@ static void update(struct drm_plane *plane, struct drm_atomic_commit *state)
 static void enable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
 {
 	struct mdp3_lite *m = to_mdp3(crtc->dev);
+	const struct drm_vblank_crtc_config config = { .offdelay_ms = 0 };
 
-	drm_crtc_vblank_on(crtc);
+	/* Software counting must stay active because SOF is never hardware-masked. */
+	drm_crtc_vblank_on_config(crtc, &config);
 	panel_power(m, true);
 }
 
