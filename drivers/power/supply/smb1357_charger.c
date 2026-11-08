@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* KYF31 SMB1357 control; register encodings and thermistor table from
  * Kyocera's GPL smb135x-charger.c and qpnp-adc-common.c.
- * Keep hardware protection enabled; fail closed on ADC or register errors.
+ * Preserve hard JEITA defaults; fail closed on ADC or register errors.
  */
 
 #include <linux/bitfield.h>
@@ -31,6 +31,10 @@
 #define SMB1357_IRQ_E		0x54
 #define SMB1357_USB_UV_OV	(BIT(0) | BIT(2))
 
+static bool readonly = true;
+module_param(readonly, bool, 0444);
+MODULE_PARM_DESC(readonly, "Observe only; set smb1357_charger.readonly=0 on a later supervised boot");
+
 #define SMB1357_POLL		(5 * HZ)
 
 struct smb1357 {
@@ -46,6 +50,7 @@ struct smb1357 {
 	bool temp_valid;
 	bool stopping;
 	bool usb100_broken;
+	bool ready;
 	int applied;
 };
 
@@ -88,6 +93,8 @@ static int smb1357_disable(struct smb1357 *chg)
 {
 	int ret;
 
+	if (readonly)
+		return 0;
 	chg->applied = -1;
 	ret = regmap_update_bits(chg->regmap, 0x40, BIT(6), BIT(6)) ?:
 	      regmap_update_bits(chg->regmap, 0x42, BIT(1) | BIT(0), 0) ?:
@@ -106,6 +113,8 @@ static int smb1357_control(struct smb1357 *chg)
 	if (ret)
 		goto fail;
 	chg->temp_valid = true;
+	if (readonly)
+		return 0;
 	ret = regmap_read(chg->regmap, 0x50, &a) ?:
 	      regmap_read(chg->regmap, 0x51, &b) ?:
 	      regmap_read(chg->regmap, 0x53, &d) ?:
@@ -140,7 +149,8 @@ static int smb1357_control(struct smb1357 *chg)
 	      regmap_update_bits(chg->regmap, 0x14, 0xed, 0) ?:
 	      regmap_update_bits(chg->regmap, 0x0e, BIT(4) | BIT(3) | BIT(2) | BIT(1), BIT(2)) ?:
 	      regmap_update_bits(chg->regmap, 0x05, BIT(5), 0) ?:
-	      regmap_update_bits(chg->regmap, 0x1a, BIT(5) | 0x0f, 0) ?:
+	      /* Preserve hard JEITA bit 5: no independent datasheet available. */
+	      regmap_update_bits(chg->regmap, 0x1a, 0x0f, 0) ?:
 	      regmap_write(chg->regmap, 0x1b, 0xb3) ?:
 	      /* Stock 768 minute safety timer, bit 5 clear enables it. */
 	      regmap_update_bits(chg->regmap, 0x16, 0x2c, 0x08) ?:
@@ -180,6 +190,8 @@ static int smb1357_cooling_set(struct thermal_cooling_device *cdev, unsigned lon
 	struct smb1357 *chg = cdev->devdata;
 	int ret;
 
+	if (!READ_ONCE(chg->ready) || readonly)
+		return -EACCES;
 	if (state > 3)
 		return -EINVAL;
 	mutex_lock(&chg->lock);
@@ -359,6 +371,8 @@ static int smb1357_set_property(struct power_supply *psy,
 	struct smb1357 *chg = power_supply_get_drvdata(psy);
 	int ret;
 
+	if (!READ_ONCE(chg->ready) || readonly)
+		return -EACCES;
 	if (psp != POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT ||
 	    (val->intval != 100000 && val->intval != 500000))
 		return -EINVAL;
@@ -372,7 +386,7 @@ static int smb1357_set_property(struct power_supply *psy,
 
 static int smb1357_writeable(struct power_supply *psy, enum power_supply_property psp)
 {
-	return psp == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT;
+	return !readonly && psp == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT;
 }
 
 static const enum power_supply_property smb1357_props[] = {
@@ -413,9 +427,37 @@ static void smb1357_stop(void *data)
 	cancel_delayed_work_sync(&chg->poll);
 	mutex_lock(&chg->lock);
 	chg->stopping = true;
+	WRITE_ONCE(chg->ready, false);
 	smb1357_disable(chg);
 	mutex_unlock(&chg->lock);
 }
+
+/* IRQ reads acknowledge latched events; even bits remain real-time status. */
+static ssize_t registers_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct smb1357 *chg = dev_get_drvdata(dev);
+	unsigned int reg, value;
+	int ret, len = 0;
+
+	mutex_lock(&chg->lock);
+	for (reg = 0; reg <= 0x56; reg++) {
+		ret = regmap_read(chg->regmap, reg, &value);
+		if (ret) {
+			mutex_unlock(&chg->lock);
+			return ret;
+		}
+		len += sysfs_emit_at(buf, len, "%02x: %02x\n", reg, value);
+	}
+	mutex_unlock(&chg->lock);
+	return len;
+}
+static DEVICE_ATTR_RO(registers);
+
+static struct attribute *smb1357_attrs[] = {
+	&dev_attr_registers.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(smb1357);
 
 static int smb1357_probe(struct i2c_client *client)
 {
@@ -423,7 +465,7 @@ static int smb1357_probe(struct i2c_client *client)
 	struct power_supply_config cfg = { .fwnode = dev_fwnode(dev) };
 	struct smb1357 *chg;
 	struct thermal_cooling_device *cdev;
-	unsigned int trim;
+	unsigned int trim, version, revision;
 	int ret;
 
 	chg = devm_kzalloc(dev, sizeof(*chg), GFP_KERNEL);
@@ -438,15 +480,27 @@ static int smb1357_probe(struct i2c_client *client)
 	chg->extcon = devm_extcon_dev_allocate(dev, smb1357_cables);
 	if (IS_ERR(chg->extcon))
 		return PTR_ERR(chg->extcon);
-	ret = devm_extcon_dev_register(dev, chg->extcon);
-	if (ret)
-		return ret;
 
 	chg->regmap = devm_regmap_init_i2c(client, &smb1357_regmap);
 	if (IS_ERR(chg->regmap))
 		return PTR_ERR(chg->regmap);
 
 	i2c_set_clientdata(client, chg);
+	INIT_DELAYED_WORK(&chg->poll, smb1357_poll);
+	/*
+	 * Stock STATUS_9 revision and VERSION3 bit 7 identify SMB1356.
+	 * The OEM FCC table used here is qualified only for that variant.
+	 */
+	ret = regmap_read(chg->regmap, 0x34, &version) ?:
+	      regmap_read(chg->regmap, 0x4f, &revision);
+	if (ret)
+		return dev_err_probe(dev, ret, "cannot identify chip; no writes\n");
+	revision &= 0x0f;
+	dev_info(dev, "VERSION3=%02x revision=%u readonly=%u\n",
+		 version, revision, readonly);
+	if (!(version & BIT(7)) ||
+	    (revision != 1 && revision != 2 && revision != 3 && revision != 5))
+		return dev_err_probe(dev, -ENODEV, "unqualified chip/revision; no writes\n");
 	ret = smb1357_disable(chg);
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot disable charging\n");
@@ -461,14 +515,21 @@ static int smb1357_probe(struct i2c_client *client)
 	if (IS_ERR(chg->psy))
 		return dev_err_probe(dev, PTR_ERR(chg->psy), "cannot register\n");
 
-	INIT_DELAYED_WORK(&chg->poll, smb1357_poll);
-	ret = devm_add_action_or_reset(dev, smb1357_stop, chg);
-	if (ret)
-		return ret;
 	cdev = devm_thermal_of_cooling_device_register(dev, 0,
 						     "smb1357", chg, &smb1357_cooling_ops);
 	if (IS_ERR(cdev))
 		return PTR_ERR(cdev);
+	ret = devm_device_add_group(dev, smb1357_groups[0]);
+	if (ret)
+		return ret;
+	ret = devm_extcon_dev_register(dev, chg->extcon);
+	if (ret)
+		return ret;
+	/* Last devres entry: stop work before unregistering any public object. */
+	ret = devm_add_action_or_reset(dev, smb1357_stop, chg);
+	if (ret)
+		return ret;
+	WRITE_ONCE(chg->ready, true);
 	schedule_delayed_work(&chg->poll, 0);
 	return 0;
 }

@@ -315,15 +315,14 @@
 	status = "okay";
 };
 
-/* External charger supplies VBUS state to controller and ULPI PHY. */
+/* USB must remain available without the external charger driver. */
 &usb {
 	dr_mode = "peripheral";
-	extcon = <&charger>;
+	usb-role-switch;
 	status = "okay";
 };
 
 &usb_hs_phy {
-	extcon = <&charger>;
 	/* Tuning from the stock qcom,hsusb-otg-phy-init-seq */
 	qcom,init-seq = /bits/ 8 <0x0 0x73>,
 				 <0x1 0x3f>,
