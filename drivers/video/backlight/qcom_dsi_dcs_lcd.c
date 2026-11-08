@@ -48,13 +48,19 @@ struct dsi_dcs_lcd {
 	struct device_node *display;
 	struct mutex lock;
 	int power;
+	bool unblank_seen;
+	bool dma_failed;
 };
 
 /* Send a DCS command without parameters; low_power: LP rather than HS transmission */
 static int dsi_dcs_send(struct dsi_dcs_lcd *p, u8 cmd, bool low_power)
 {
-	u32 ctrl, val;
+	u32 ctrl, dma_ctrl, dma_base, dma_len, val;
 	int ret;
+
+	/* A timed-out DMA may still own the buffer. Never submit it again. */
+	if (p->dma_failed)
+		return -EIO;
 
 	/* MSM command format in memory: data0, data1, data type, flags (last packet) */
 	p->buf[0] = cmd;
@@ -64,6 +70,9 @@ static int dsi_dcs_send(struct dsi_dcs_lcd *p, u8 cmd, bool low_power)
 	dma_wmb();
 
 	ctrl = readl(p->base + DSI_CTRL);
+	dma_ctrl = readl(p->base + DSI_CMD_DMA_CTRL);
+	dma_base = readl(p->base + DSI_DMA_BASE);
+	dma_len = readl(p->base + DSI_DMA_LEN);
 	writel(ctrl | DSI_CTRL_CMD_MODE_EN, p->base + DSI_CTRL);
 	writel(DSI_CMD_DMA_FROM_FB | (low_power ? DSI_CMD_DMA_LOW_POWER : 0),
 	       p->base + DSI_CMD_DMA_CTRL);
@@ -72,9 +81,17 @@ static int dsi_dcs_send(struct dsi_dcs_lcd *p, u8 cmd, bool low_power)
 	if ((ctrl & DSI_CTRL_VID_MODE_EN) &&
 	    (readl(p->base + DSI_STATUS0) & DSI_STATUS0_VIDEO_BUSY)) {
 		writel(DSI_IRQ_VIDEO_DONE, p->base + DSI_INTR_CTRL);
-		readl_poll_timeout(p->base + DSI_INTR_CTRL, val, val & DSI_IRQ_VIDEO_DONE,
-				   100, 50000);
+		ret = readl_poll_timeout(p->base + DSI_INTR_CTRL, val,
+				 val & DSI_IRQ_VIDEO_DONE, 100, 50000);
+		if (ret)
+			goto restore;
 	}
+
+	/* Do not trigger into an active video transfer, even after VIDEO_DONE. */
+	ret = readl_poll_timeout(p->base + DSI_STATUS0, val,
+			 !(val & DSI_STATUS0_VIDEO_BUSY), 10, 50000);
+	if (ret)
+		goto restore;
 
 	writel(DSI_IRQ_CMD_DMA_DONE, p->base + DSI_INTR_CTRL);
 	writel(p->buf_dma, p->base + DSI_DMA_BASE);
@@ -85,6 +102,13 @@ static int dsi_dcs_send(struct dsi_dcs_lcd *p, u8 cmd, bool low_power)
 				 100, 200000);
 	writel(DSI_IRQ_CMD_DMA_DONE, p->base + DSI_INTR_CTRL);
 
+	if (ret)
+		p->dma_failed = true;
+restore:
+	/* Restore the bootloader command configuration on every exit path. */
+	writel(dma_base, p->base + DSI_DMA_BASE);
+	writel(dma_len, p->base + DSI_DMA_LEN);
+	writel(dma_ctrl, p->base + DSI_CMD_DMA_CTRL);
 	writel(ctrl, p->base + DSI_CTRL);
 	if (ret)
 		dev_err(p->dev, "DCS 0x%02x not sent\n", cmd);
@@ -102,15 +126,22 @@ static void dsi_dcs_backlight(struct dsi_dcs_lcd *p, bool on)
 static int dsi_dcs_set_power(struct lcd_device *lcd, int power)
 {
 	struct dsi_dcs_lcd *p = lcd_get_data(lcd);
-	bool on = power == LCD_POWER_ON, was = p->power == LCD_POWER_ON;
+	bool on = power == LCD_POWER_ON, was;
 	int ret = 0;
 
 	mutex_lock(&p->lock);
+	/* Preserve continuous splash until an owner explicitly unblanks us. */
+	if (on)
+		p->unblank_seen = true;
+	else if (!p->unblank_seen)
+		goto unlock;
+	was = p->power == LCD_POWER_ON;
 	if (on && !was) {
 		ret = dsi_dcs_send(p, MIPI_DCS_EXIT_SLEEP_MODE, true);
 		msleep(120);
 		ret = ret ?: dsi_dcs_send(p, MIPI_DCS_SET_DISPLAY_ON, true);
-		dsi_dcs_backlight(p, true);
+		if (!ret)
+			dsi_dcs_backlight(p, true);
 	} else if (!on && was) {
 		dsi_dcs_backlight(p, false);
 		ret = dsi_dcs_send(p, MIPI_DCS_SET_DISPLAY_OFF, false);
@@ -120,6 +151,7 @@ static int dsi_dcs_set_power(struct lcd_device *lcd, int power)
 	}
 	if (!ret)
 		p->power = on ? LCD_POWER_ON : LCD_POWER_OFF;
+unlock:
 	mutex_unlock(&p->lock);
 
 	return ret;
