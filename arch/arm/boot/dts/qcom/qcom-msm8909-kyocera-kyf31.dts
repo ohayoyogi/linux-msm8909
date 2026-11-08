@@ -44,6 +44,9 @@
 			vdda-supply = <&pm8916_l2>;
 			vdd-supply = <&pm8916_l17>;
 			vddio-supply = <&pm8916_l15>;
+			/* The DSI PLL's vddio (stock mdss_dsi_pll_8909), shared with the camera's DOVDD:
+			 * without a vote here the camera turning it off stops the DSI clocks. */
+			vddio-pll-supply = <&pm8916_l6>;
 			status = "disabled";
 		};
 	};
