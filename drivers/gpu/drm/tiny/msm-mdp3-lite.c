@@ -52,6 +52,7 @@ struct mdp3_pipe {
 
 struct mdp3_lite {
 	struct drm_device drm;
+	bool degraded;
 	struct mdp3_pipe pipe;
 	struct drm_connector connector;
 	void __iomem *mdp, *dma, *video, *dsi;
@@ -373,52 +374,15 @@ static void stop_irq(void *data)
 
 	writel(0, m->mdp + IRQ_EN);
 }
-static int probe(struct platform_device *pdev)
+static int adopt(struct platform_device *pdev, struct mdp3_lite *m)
 {
 	struct device *dev = &pdev->dev;
-	struct mdp3_lite *m;
 	static const u32 formats[] = { DRM_FORMAT_XRGB8888, DRM_FORMAT_RGB888 };
 	int ret, irq, i;
 	struct device_node *np;
 	struct resource splash;
 	u32 addr, stride;
 
-	if (pack_pattern < -1 || pack_pattern > 63)
-		return -EINVAL;
-	m = devm_drm_dev_alloc(dev, &mdp3_driver, struct mdp3_lite, drm);
-	if (IS_ERR(m))
-		return PTR_ERR(m);
-	platform_set_drvdata(pdev, m);
-	spin_lock_init(&m->lock);
-	init_completion(&m->flipped);
-	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
-	if (ret)
-		return ret;
-	m->mdp = devm_platform_ioremap_resource(pdev, 0);
-	m->dma = devm_platform_ioremap_resource(pdev, 1);
-	m->video = devm_platform_ioremap_resource(pdev, 2);
-	m->dsi = devm_platform_ioremap_resource(pdev, 3);
-	if (IS_ERR(m->mdp) || IS_ERR(m->dma) || IS_ERR(m->video) || IS_ERR(m->dsi))
-		return -ENODEV;
-	m->bl = devm_of_find_backlight(dev);
-	if (IS_ERR(m->bl))
-		return dev_err_probe(dev, PTR_ERR(m->bl), "backlight\n");
-	m->supplies[0].supply = "vdda";
-	m->supplies[1].supply = "vdd";
-	m->supplies[2].supply = "vddio";
-	m->supplies[3].supply = "vddio-pll";
-	ret = regulator_bulk_get(dev, 4, m->supplies);
-	if (ret)
-		return dev_err_probe(dev, ret, "supplies\n");
-	m->nclks = clk_bulk_get_all(dev, &m->clks);
-	if (m->nclks < 0)
-		return m->nclks;
-	pm_runtime_enable(dev);
-	ret = pm_runtime_resume_and_get(dev);
-	if (ret < 0) {
-		pm_runtime_disable(dev);
-		return ret;
-	}
 	/*
 	 * Deliberate lifetime holds, including probe failure and partial enable.
 	 * Bulk enable rollback/devres disable could extinguish lk2nd's scanout.
@@ -503,11 +467,67 @@ static int probe(struct platform_device *pdev)
 		 addr, stride, readl(m->dma + DMA_CFG));
 	return drm_dev_register(&m->drm, 0);
 }
+static int probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct mdp3_lite *m;
+	int ret;
+
+	if (pack_pattern < -1 || pack_pattern > 63)
+		return -EINVAL;
+	m = devm_drm_dev_alloc(dev, &mdp3_driver, struct mdp3_lite, drm);
+	if (IS_ERR(m))
+		return PTR_ERR(m);
+	platform_set_drvdata(pdev, m);
+	spin_lock_init(&m->lock);
+	init_completion(&m->flipped);
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	if (ret)
+		return ret;
+	m->mdp = devm_platform_ioremap_resource(pdev, 0);
+	m->dma = devm_platform_ioremap_resource(pdev, 1);
+	m->video = devm_platform_ioremap_resource(pdev, 2);
+	m->dsi = devm_platform_ioremap_resource(pdev, 3);
+	if (IS_ERR(m->mdp) || IS_ERR(m->dma) || IS_ERR(m->video) || IS_ERR(m->dsi))
+		return -ENODEV;
+	m->bl = devm_of_find_backlight(dev);
+	if (IS_ERR(m->bl))
+		return dev_err_probe(dev, PTR_ERR(m->bl), "backlight\n");
+	m->supplies[0].supply = "vdda";
+	m->supplies[1].supply = "vdd";
+	m->supplies[2].supply = "vddio";
+	m->supplies[3].supply = "vddio-pll";
+	ret = regulator_bulk_get(dev, 4, m->supplies);
+	if (ret)
+		return dev_err_probe(dev, ret, "supplies\n");
+	m->nclks = clk_bulk_get_all(dev, &m->clks);
+	if (m->nclks < 0)
+		return m->nclks;
+	pm_runtime_enable(dev);
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0) {
+		pm_runtime_disable(dev);
+		return ret;
+	}
+	/*
+	 * From here on lk2nd's scanout depends on our votes. Failing probe would
+	 * detach the device from its power domain (PD_FLAG_DETACH_POWER_OFF) and let
+	 * the MDSS GDSC collapse, so a failure only leaves us bound without DRM.
+	 */
+	ret = adopt(pdev, m);
+	if (ret) {
+		dev_err(dev, "adoption failed (%d); keeping the splash, no DRM device\n", ret);
+		m->degraded = true;
+	}
+	return 0;
+}
 static void remove_driver(struct platform_device *pdev)
 {
 	struct mdp3_lite *m = platform_get_drvdata(pdev);
 	u32 v;
 
+	if (m->degraded)
+		return;
 	drm_dev_unplug(&m->drm);
 	drm_atomic_helper_shutdown(&m->drm);
 	/* DMA must not outlive GEM buffers on unbind. */
