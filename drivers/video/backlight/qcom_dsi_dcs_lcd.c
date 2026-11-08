@@ -148,6 +148,9 @@ static int dsi_dcs_set_power(struct lcd_device *lcd, int power)
 		msleep(20);
 		ret = ret ?: dsi_dcs_send(p, MIPI_DCS_ENTER_SLEEP_MODE, false);
 		msleep(100);
+		/* The panel may still be showing the image: don't leave it unlit */
+		if (ret)
+			dsi_dcs_backlight(p, true);
 	}
 	if (!ret)
 		p->power = on ? LCD_POWER_ON : LCD_POWER_OFF;
