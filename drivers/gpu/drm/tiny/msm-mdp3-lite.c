@@ -1,0 +1,512 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Experimental MSM8909 bootloader video-pipeline handover. No cold modeset. */
+#include <linux/backlight.h>
+#include <linux/clk.h>
+#include <linux/completion.h>
+#include <linux/delay.h>
+#include <linux/dma-mapping.h>
+#include <linux/interrupt.h>
+#include <linux/io.h>
+#include <linux/iopoll.h>
+#include <linux/module.h>
+#include <linux/of_address.h>
+#include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
+#include <linux/regulator/consumer.h>
+#include <drm/drm_atomic.h>
+#include <drm/drm_atomic_helper.h>
+#include <drm/drm_connector.h>
+#include <drm/drm_device.h>
+#include <drm/drm_fb_dma_helper.h>
+#include <drm/drm_drv.h>
+#include <drm/drm_fourcc.h>
+#include <drm/drm_framebuffer.h>
+#include <drm/drm_gem_atomic_helper.h>
+#include <drm/drm_gem_dma_helper.h>
+#include <drm/drm_gem_framebuffer_helper.h>
+#include <drm/drm_managed.h>
+#include <drm/drm_probe_helper.h>
+#include <drm/drm_plane_helper.h>
+#include <drm/drm_encoder.h>
+#include <drm/drm_vblank.h>
+
+#define IRQ_EN 0x20
+#define IRQ_STATUS 0x24
+#define IRQ_CLEAR 0x28
+#define SOF BIT(15)
+#define UNDERFLOW BIT(16)
+#define DMA_CFG 0x00
+#define DMA_ADDR 0x08
+#define DMA_STRIDE 0x0c
+#define VIDEO_EN 0x00
+
+struct mdp3_pipe {
+	struct drm_crtc crtc;
+	struct drm_plane plane;
+	struct drm_encoder encoder;
+};
+
+struct mdp3_lite {
+	struct drm_device drm;
+	struct mdp3_pipe pipe;
+	struct drm_connector connector;
+	void __iomem *mdp, *dma, *video, *dsi;
+	struct backlight_device *bl;
+	struct clk_bulk_data *clks;
+	int nclks;
+	struct regulator_bulk_data supplies[4];
+	spinlock_t lock;
+	struct completion flipped;
+	u32 addr, stride, cfg;
+	unsigned int pending;
+	bool asleep, failed;
+	struct drm_framebuffer *held_fb, *failed_fb;
+	u8 *cmd;
+	dma_addr_t cmd_dma;
+};
+#define to_mdp3(d) container_of(d, struct mdp3_lite, drm)
+static const struct drm_display_mode fixed_mode = {
+	DRM_MODE("480x854", DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+		 31104, 480, 544, 548, 600, 0, 854, 860, 861, 864, 0, 0),
+};
+
+static int dcs(struct mdp3_lite *m, u8 cmd, bool lp)
+{
+	u32 ctrl = readl(m->dsi + 4), dma = readl(m->dsi + 0x3c), v;
+	int ret;
+
+	m->cmd[0] = cmd; m->cmd[1] = 0;
+	m->cmd[2] = 0x05; m->cmd[3] = BIT(7);
+	dma_wmb();
+	writel(ctrl | BIT(2), m->dsi + 4);
+	writel(BIT(28) | (lp ? BIT(26) : 0), m->dsi + 0x3c);
+	/* Preserve interrupt enables: status and enable bits share this register. */
+	v = readl(m->dsi + 0x110) & (BIT(1) | BIT(9) | BIT(17) | BIT(21) | BIT(25));
+	writel(v | BIT(16), m->dsi + 0x110);
+	ret = readl_poll_timeout(m->dsi + 0x110, v, v & BIT(16), 100, 50000);
+	if (ret)
+		goto restore;
+	v &= (BIT(1) | BIT(9) | BIT(17) | BIT(21) | BIT(25));
+	writel(v | BIT(0), m->dsi + 0x110);
+	writel(m->cmd_dma, m->dsi + 0x48);
+	writel(4, m->dsi + 0x4c);
+	/* Order command address and length before starting the DMA engine. */
+	wmb();
+	writel(1, m->dsi + 0x90);
+	ret = readl_poll_timeout(m->dsi + 0x110, v, v & BIT(0), 100, 200000);
+	writel((v & (BIT(1) | BIT(9) | BIT(17) | BIT(21) | BIT(25))) | BIT(0), m->dsi + 0x110);
+restore:
+	writel(dma, m->dsi + 0x3c);
+	writel(ctrl, m->dsi + 4);
+	return ret;
+}
+
+static void panel_power(struct mdp3_lite *m, bool on)
+{
+	int ret;
+
+	if (m->asleep == !on || m->failed)
+		return;
+	if (on) {
+		ret = dcs(m, 0x11, true);
+		msleep(120);
+		ret = ret ?: dcs(m, 0x29, true);
+	} else {
+		backlight_disable(m->bl);
+		ret = dcs(m, 0x28, false);
+		msleep(20);
+		ret = ret ?: dcs(m, 0x10, false);
+		msleep(100);
+	}
+	if (ret) {
+		dev_err(m->drm.dev, "DCS power transition failed: %d\n", ret);
+		return;
+	}
+	m->asleep = !on;
+	if (on)
+		backlight_enable(m->bl);
+}
+
+static irqreturn_t mdp3_irq(int irq, void *data)
+{
+	struct mdp3_lite *m = data;
+	u32 status = readl(m->mdp + IRQ_STATUS) & (SOF | UNDERFLOW);
+	bool done = false;
+	unsigned long flags;
+
+	if (!status)
+		return IRQ_NONE;
+	writel(status, m->mdp + IRQ_CLEAR);
+	if (status & UNDERFLOW)
+		dev_warn_ratelimited(m->drm.dev, "scanout underflow\n");
+	if (status & SOF) {
+		spin_lock_irqsave(&m->lock, flags);
+		if (m->pending == 2) {
+			writel(m->cfg, m->dma + DMA_CFG);
+			writel(m->stride, m->dma + DMA_STRIDE);
+			dma_wmb();
+			writel(m->addr, m->dma + DMA_ADDR);
+			readl(m->dma + DMA_ADDR);
+			m->pending = 1;
+		} else if (m->pending == 1) {
+			m->pending = 0;
+			done = true;
+		}
+		spin_unlock_irqrestore(&m->lock, flags);
+		drm_crtc_handle_vblank(&m->pipe.crtc);
+		if (done)
+			complete(&m->flipped);
+	}
+	return IRQ_HANDLED;
+}
+
+static enum drm_mode_status mode_valid(struct drm_crtc *crtc,
+				       const struct drm_display_mode *mode)
+{
+	return drm_mode_equal(mode, &fixed_mode) ? MODE_OK : MODE_BAD;
+}
+
+static int plane_check(struct drm_plane *plane, struct drm_atomic_commit *state)
+{
+	struct mdp3_lite *m = to_mdp3(plane->dev);
+	struct drm_plane_state *p = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_crtc_state *c = p->crtc ? drm_atomic_get_new_crtc_state(state, p->crtc) : NULL;
+	int ret;
+
+	if (m->failed && p->fb)
+		return -EIO;
+	ret = drm_atomic_helper_check_plane_state(p, c, DRM_PLANE_NO_SCALING,
+						DRM_PLANE_NO_SCALING, false, false);
+	if (ret || !p->visible)
+		return ret;
+	if (p->fb->pitches[0] > 0xffff || p->fb->pitches[0] & 3)
+		return -EINVAL;
+	return 0;
+}
+
+static void update(struct drm_plane *plane, struct drm_atomic_commit *state)
+{
+	struct mdp3_lite *m = to_mdp3(plane->dev);
+	struct mdp3_pipe *pipe = &m->pipe;
+	struct drm_plane_state *p = pipe->plane.state;
+	struct drm_framebuffer *fb = p->fb;
+	struct drm_pending_vblank_event *event;
+	unsigned long flags;
+
+	if (fb && !m->failed) {
+		drm_framebuffer_get(fb);
+		reinit_completion(&m->flipped);
+		spin_lock_irqsave(&m->lock, flags);
+		m->addr = drm_fb_dma_get_gem_addr(fb, p, 0);
+		m->stride = fb->pitches[0];
+		/* Preserve output selection, dither, alignment and component depth. */
+		m->cfg = readl(m->dma + DMA_CFG) & ~(GENMASK(26, 25) | GENMASK(13, 8));
+		/* DRM RGB888 is B,G,R in memory; downstream MDP_RGB_888 is R,G,B. */
+		m->cfg |= (0x21 << 8) | (fb->format->format == DRM_FORMAT_XRGB8888 ? 2 << 25 : 0);
+		m->pending = 2;
+		spin_unlock_irqrestore(&m->lock, flags);
+		if (!wait_for_completion_timeout(&m->flipped, msecs_to_jiffies(150))) {
+			/* Stop fetching before helpers can release the previous GEM buffer. */
+			spin_lock_irqsave(&m->lock, flags);
+			m->pending = 0;
+			writel(0, m->video + VIDEO_EN);
+			readl(m->video + VIDEO_EN);
+			m->failed = true;
+			spin_unlock_irqrestore(&m->lock, flags);
+			msleep(50);
+			dev_err(m->drm.dev, "SOF timeout: video stopped; reboot required\n");
+		}
+		if (m->failed) {
+			/* Retain both candidates even if hardware did not quiesce. */
+			m->failed_fb = fb;
+		} else {
+			if (m->held_fb)
+				drm_framebuffer_put(m->held_fb);
+			m->held_fb = fb;
+		}
+	}
+	spin_lock_irqsave(&m->drm.event_lock, flags);
+	event = pipe->crtc.state->event;
+	pipe->crtc.state->event = NULL;
+	if (event)
+		drm_crtc_send_vblank_event(&pipe->crtc, event);
+	spin_unlock_irqrestore(&m->drm.event_lock, flags);
+}
+
+static void enable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+{
+	struct mdp3_lite *m = to_mdp3(crtc->dev);
+
+	drm_crtc_vblank_on(crtc);
+	panel_power(m, true);
+}
+
+static void disable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+{
+	panel_power(to_mdp3(crtc->dev), false);
+	drm_crtc_vblank_off(crtc);
+}
+
+static int crtc_check(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *c = drm_atomic_get_new_crtc_state(state, crtc);
+
+	if (c->enable) {
+		int ret = drm_atomic_helper_check_crtc_primary_plane(c);
+
+		if (ret)
+			return ret;
+	}
+	return drm_atomic_add_affected_planes(state, crtc);
+}
+
+/* SOF stays enabled while the inherited video engine runs, including DPMS off. */
+static int enable_vblank(struct drm_crtc *crtc)
+{
+	return 0;
+}
+
+static void disable_vblank(struct drm_crtc *crtc)
+{
+}
+
+static const struct drm_plane_funcs plane_funcs = {
+	.update_plane = drm_atomic_helper_update_plane,
+	.disable_plane = drm_atomic_helper_disable_plane,
+	.destroy = drm_plane_cleanup,
+	.reset = drm_atomic_helper_plane_reset,
+	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
+};
+
+static const struct drm_plane_helper_funcs plane_helpers = {
+	.prepare_fb = drm_gem_plane_helper_prepare_fb,
+	.atomic_check = plane_check,
+	.atomic_update = update,
+	.atomic_disable = update,
+};
+
+static const struct drm_crtc_funcs crtc_funcs = {
+	.reset = drm_atomic_helper_crtc_reset,
+	.destroy = drm_crtc_cleanup,
+	.set_config = drm_atomic_helper_set_config,
+	.page_flip = drm_atomic_helper_page_flip,
+	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
+	.enable_vblank = enable_vblank,
+	.disable_vblank = disable_vblank,
+};
+
+static const struct drm_crtc_helper_funcs crtc_helpers = {
+	.mode_valid = mode_valid,
+	.atomic_check = crtc_check,
+	.atomic_enable = enable,
+	.atomic_disable = disable,
+};
+
+static const struct drm_encoder_funcs encoder_funcs = {
+	.destroy = drm_encoder_cleanup,
+};
+
+static int get_modes(struct drm_connector *connector)
+{
+	struct drm_display_mode *mode = drm_mode_duplicate(connector->dev, &fixed_mode);
+
+	if (!mode)
+		return -ENOMEM;
+	drm_mode_probed_add(connector, mode);
+	return 1;
+}
+static const struct drm_connector_helper_funcs connector_helpers = { .get_modes = get_modes };
+static const struct drm_connector_funcs connector_funcs = {
+	.fill_modes = drm_helper_probe_single_connector_modes, .destroy = drm_connector_cleanup,
+	.reset = drm_atomic_helper_connector_reset,
+	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+};
+static const struct drm_mode_config_funcs mode_funcs = {
+	.fb_create = drm_gem_fb_create, .atomic_check = drm_atomic_helper_check,
+	.atomic_commit = drm_atomic_helper_commit,
+};
+DEFINE_DRM_GEM_DMA_FOPS(mdp3_fops);
+static const struct drm_driver mdp3_driver = {
+	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
+	.fops = &mdp3_fops, DRM_GEM_DMA_DRIVER_OPS,
+	.name = "msm-mdp3-lite", .desc = "MSM8909 splash handover", .major = 1,
+};
+static void release_power(void *data)
+{
+	struct mdp3_lite *m = data;
+
+	clk_bulk_disable_unprepare(m->nclks, m->clks);
+	regulator_bulk_disable(4, m->supplies);
+	pm_runtime_put_sync(m->drm.dev);
+	pm_runtime_disable(m->drm.dev);
+}
+static void stop_irq(void *data)
+{
+	struct mdp3_lite *m = data;
+
+	writel(0, m->mdp + IRQ_EN);
+}
+static int probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct mdp3_lite *m;
+	static const u32 formats[] = { DRM_FORMAT_XRGB8888, DRM_FORMAT_RGB888 };
+	int ret, irq;
+	struct device_node *np;
+	struct resource splash;
+	u32 addr, stride;
+
+	m = devm_drm_dev_alloc(dev, &mdp3_driver, struct mdp3_lite, drm);
+	if (IS_ERR(m))
+		return PTR_ERR(m);
+	platform_set_drvdata(pdev, m);
+	spin_lock_init(&m->lock);
+	init_completion(&m->flipped);
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	if (ret)
+		return ret;
+	m->mdp = devm_platform_ioremap_resource(pdev, 0);
+	m->dma = devm_platform_ioremap_resource(pdev, 1);
+	m->video = devm_platform_ioremap_resource(pdev, 2);
+	m->dsi = devm_platform_ioremap_resource(pdev, 3);
+	if (IS_ERR(m->mdp) || IS_ERR(m->dma) || IS_ERR(m->video) || IS_ERR(m->dsi))
+		return -ENODEV;
+	m->bl = devm_of_find_backlight(dev);
+	if (IS_ERR(m->bl))
+		return dev_err_probe(dev, PTR_ERR(m->bl), "backlight\n");
+	m->supplies[0].supply = "vdda";
+	m->supplies[1].supply = "vdd";
+	m->supplies[2].supply = "vddio";
+	m->supplies[3].supply = "vddio-pll";
+	ret = devm_regulator_bulk_get(dev, 4, m->supplies);
+	if (ret)
+		return dev_err_probe(dev, ret, "supplies\n");
+	m->nclks = devm_clk_bulk_get_all(dev, &m->clks);
+	if (m->nclks < 0)
+		return m->nclks;
+	pm_runtime_enable(dev);
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0) {
+		pm_runtime_disable(dev);
+		return ret;
+	}
+	ret = regulator_bulk_enable(4, m->supplies);
+	if (ret)
+		goto put_pm;
+	ret = clk_bulk_prepare_enable(m->nclks, m->clks);
+	if (ret) {
+		regulator_bulk_disable(4, m->supplies);
+		goto put_pm;
+	}
+	ret = devm_add_action_or_reset(dev, release_power, m);
+	if (ret)
+		return ret;
+	if (!(readl(m->video + VIDEO_EN) & 1) ||
+	    (readl(m->dma + DMA_CFG) & GENMASK(20, 19)) != (3 << 19) ||
+	    readl(m->dma + 4) != (854 << 16 | 480) ||
+	    !(readl(m->dsi + 4) & BIT(1)))
+		return dev_err_probe(dev, -ENODEV, "480x854 bootloader video required\n");
+	/* A disabled simplefb cannot reserve memory without lk2nd's handoff. */
+	np = of_parse_phandle(dev->of_node, "memory-region", 0);
+	ret = np ? of_address_to_resource(np, 0, &splash) : -EINVAL;
+	of_node_put(np);
+	if (ret)
+		return dev_err_probe(dev, ret, "reserved splash required\n");
+	addr = readl(m->dma + DMA_ADDR);
+	stride = readl(m->dma + DMA_STRIDE);
+	if (addr < splash.start || !stride ||
+	    (u64)addr + (u64)stride * 854 > (u64)splash.end + 1)
+		return dev_err_probe(dev, -EINVAL, "splash outside reserved memory\n");
+	m->cmd = dmam_alloc_coherent(dev, 16, &m->cmd_dma, GFP_KERNEL);
+	if (!m->cmd)
+		return -ENOMEM;
+	ret = drmm_mode_config_init(&m->drm);
+	if (ret)
+		return ret;
+	m->drm.mode_config.funcs = &mode_funcs;
+	m->drm.mode_config.min_width = m->drm.mode_config.max_width = 480;
+	m->drm.mode_config.min_height = m->drm.mode_config.max_height = 854;
+	ret = drm_connector_init(&m->drm, &m->connector, &connector_funcs, DRM_MODE_CONNECTOR_DSI);
+	if (ret)
+		return ret;
+	drm_connector_helper_add(&m->connector, &connector_helpers);
+	ret = drm_universal_plane_init(&m->drm, &m->pipe.plane, 1, &plane_funcs,
+			formats, ARRAY_SIZE(formats), NULL, DRM_PLANE_TYPE_PRIMARY, NULL);
+	if (ret)
+		return ret;
+	drm_plane_helper_add(&m->pipe.plane, &plane_helpers);
+	ret = drm_crtc_init_with_planes(&m->drm, &m->pipe.crtc, &m->pipe.plane,
+					NULL, &crtc_funcs, NULL);
+	if (ret)
+		return ret;
+	drm_crtc_helper_add(&m->pipe.crtc, &crtc_helpers);
+	ret = drm_encoder_init(&m->drm, &m->pipe.encoder, &encoder_funcs,
+			       DRM_MODE_ENCODER_DSI, NULL);
+	if (ret)
+		return ret;
+	m->pipe.encoder.possible_crtcs = 1;
+	ret = drm_connector_attach_encoder(&m->connector, &m->pipe.encoder);
+	if (ret)
+		return ret;
+	ret = drm_vblank_init(&m->drm, 1);
+	if (ret)
+		return ret;
+	irq = platform_get_irq(pdev, 0);
+	if (irq < 0)
+		return irq;
+	writel(0, m->mdp + IRQ_EN);
+	writel(SOF | UNDERFLOW, m->mdp + IRQ_CLEAR);
+	ret = devm_request_irq(dev, irq, mdp3_irq, 0, dev_name(dev), m);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(dev, stop_irq, m);
+	if (ret)
+		return ret;
+	writel(SOF | UNDERFLOW, m->mdp + IRQ_EN);
+	drm_mode_config_reset(&m->drm);
+	/* No fbdev client: keep the splash untouched until the first userspace commit. */
+	dev_info(dev, "adopting splash addr=%08x stride=%u config=%08x\n",
+		 addr, stride, readl(m->dma + DMA_CFG));
+	return drm_dev_register(&m->drm, 0);
+put_pm:
+	pm_runtime_put_sync(dev);
+	pm_runtime_disable(dev);
+	return ret;
+}
+static void remove_driver(struct platform_device *pdev)
+{
+	struct mdp3_lite *m = platform_get_drvdata(pdev);
+	u32 v;
+
+	drm_dev_unplug(&m->drm);
+	drm_atomic_helper_shutdown(&m->drm);
+	/* DMA must not outlive GEM buffers on unbind. */
+	writel(0, m->video + VIDEO_EN);
+	if (readl_poll_timeout(m->mdp + 0x38, v, !(v & (BIT(6) | BIT(11))), 100, 100000)) {
+		dev_err(m->drm.dev, "DMA still busy; retaining scanout references\n");
+		return;
+	}
+	if (m->failed_fb) {
+		drm_framebuffer_put(m->failed_fb);
+		m->failed_fb = NULL;
+	}
+	if (m->held_fb) {
+		drm_framebuffer_put(m->held_fb);
+		m->held_fb = NULL;
+	}
+}
+static const struct of_device_id mdp3_match[] = {
+	{ .compatible = "qcom,msm8909-mdp3-lite" }, { }
+};
+MODULE_DEVICE_TABLE(of, mdp3_match);
+static struct platform_driver mdp3_platform = {
+	.probe = probe, .remove = remove_driver,
+	.driver = { .name = "msm-mdp3-lite", .of_match_table = mdp3_match,
+		    .suppress_bind_attrs = true },
+};
+module_platform_driver(mdp3_platform);
+MODULE_DESCRIPTION("Experimental MSM8909 bootloader pipeline DRM handover");
+MODULE_LICENSE("GPL");

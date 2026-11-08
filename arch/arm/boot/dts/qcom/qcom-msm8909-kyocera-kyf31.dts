@@ -646,3 +646,5 @@
 		qcom,hw-settle-time = <2000>;
 	};
 };
+
+#include "qcom-msm8909-kyf31-mdp3-lite.dtsi"

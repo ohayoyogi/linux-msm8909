@@ -1,0 +1,23 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Experimental bootloader handover; deliberately disabled in the normal DT. */
+/ {
+	mdp3_lite: display-controller@1a00000 {
+		compatible = "qcom,msm8909-mdp3-lite";
+		reg = <0x01a00000 0x1000>, <0x01a90000 0x100>,
+		      <0x01af0000 0x100>, <0x01ac8000 0x300>;
+		reg-names = "irq", "dma", "video", "dsi";
+		interrupt-parent = <&intc>;
+		interrupts = <GIC_SPI 72 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&gcc MDSS_GDSC>;
+		clocks = <&gcc GCC_MDSS_AHB_CLK>, <&gcc GCC_MDSS_AXI_CLK>,
+			 <&gcc GCC_MDSS_MDP_CLK>, <&gcc GCC_MDSS_VSYNC_CLK>,
+			 <&gcc GCC_MDSS_BYTE0_CLK>, <&gcc GCC_MDSS_ESC0_CLK>,
+			 <&gcc GCC_MDSS_PCLK0_CLK>;
+		vdda-supply = <&pm8916_l2>;
+		vdd-supply = <&pm8916_l17>;
+		vddio-supply = <&pm8916_l15>;
+		vddio-pll-supply = <&pm8916_l6>;
+		backlight = <&backlight>;
+		status = "disabled";
+	};
+};

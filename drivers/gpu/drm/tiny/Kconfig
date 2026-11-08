@@ -225,3 +225,12 @@ config TINYDRM_SHARP_MEMORY
 	  * 4.40" Sharp Memory LCD (LS044Q7DH01)
 
 	  If M is selected the module will be called sharp_memory.
+
+config DRM_MSM_MDP3_LITE
+	tristate "Experimental MSM8909 MDP3 bootloader handover"
+	depends on DRM && OF && COMMON_CLK && PM && BACKLIGHT_CLASS_DEVICE
+	select DRM_KMS_HELPER
+	select DRM_GEM_DMA_HELPER
+	help
+	  Adopt an already running 480x854 MDP3/DSI video pipeline. No cold
+	  modeset or suspend support. Enable only in an explicit test DT.
