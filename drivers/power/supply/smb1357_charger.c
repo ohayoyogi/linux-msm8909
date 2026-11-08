@@ -45,6 +45,7 @@ struct smb1357 {
 	int temp;
 	bool temp_valid;
 	bool stopping;
+	bool usb100_broken;
 	int applied;
 };
 
@@ -89,7 +90,7 @@ static int smb1357_disable(struct smb1357 *chg)
 
 	chg->applied = -1;
 	ret = regmap_update_bits(chg->regmap, 0x40, BIT(6), BIT(6)) ?:
-	      regmap_update_bits(chg->regmap, 0x42, BIT(1), 0) ?:
+	      regmap_update_bits(chg->regmap, 0x42, BIT(1) | BIT(0), 0) ?:
 	      regmap_update_bits(chg->regmap, 0x14, BIT(7) | BIT(6), 0);
 	return ret;
 }
@@ -111,7 +112,8 @@ static int smb1357_control(struct smb1357 *chg)
 	      regmap_read(chg->regmap, 0x40, &permission);
 	if (ret)
 		goto fail;
-	if (chg->stopping || chg->cooling == 3 || chg->temp <= 0 ||
+	if (chg->stopping || chg->cooling == 3 ||
+	    (chg->usb100_broken && chg->input_ua == 100000) || chg->temp <= 0 ||
 	    chg->temp >= 500 || (a & (BIT(6) | BIT(4))) ||
 	    (b & (BIT(6) | BIT(4) | BIT(0))) ||
 	    (d & (BIT(6) | BIT(2) | BIT(0))))
@@ -142,8 +144,11 @@ static int smb1357_control(struct smb1357 *chg)
 	      regmap_write(chg->regmap, 0x1b, 0xb3) ?:
 	      /* Stock 768 minute safety timer, bit 5 clear enables it. */
 	      regmap_update_bits(chg->regmap, 0x16, 0x2c, 0x08) ?:
+	      /* Also bound APSD-controlled current on USB100 erratum silicon. */
+	      regmap_update_bits(chg->regmap, 0x0c, 0x1f, 4) ?:
 	      regmap_update_bits(chg->regmap, 0x41, 0x07,
-				  BIT(2) | (chg->input_ua == 100000 ? 2 : 0)) ?:
+		(chg->usb100_broken ? 0 : BIT(2)) |
+		(chg->input_ua == 100000 ? 2 : 0)) ?:
 	      regmap_update_bits(chg->regmap, 0x42, BIT(1), BIT(1));
 	if (ret)
 		goto fail;
@@ -227,6 +232,8 @@ static int smb1357_status(struct smb1357 *chg, int *online, int *status, int *ty
 		*status = POWER_SUPPLY_STATUS_DISCHARGING;
 	else if (c & SMB1357_IRQ_C_TERM)
 		*status = POWER_SUPPLY_STATUS_FULL;
+	else if (s4 & BIT(3)) /* Stock CHG_HOLD_OFF */
+		*status = POWER_SUPPLY_STATUS_NOT_CHARGING;
 	else if (*type != POWER_SUPPLY_CHARGE_TYPE_NONE)
 		*status = POWER_SUPPLY_STATUS_CHARGING;
 	else
@@ -416,6 +423,7 @@ static int smb1357_probe(struct i2c_client *client)
 	struct power_supply_config cfg = { .fwnode = dev_fwnode(dev) };
 	struct smb1357 *chg;
 	struct thermal_cooling_device *cdev;
+	unsigned int trim;
 	int ret;
 
 	chg = devm_kzalloc(dev, sizeof(*chg), GFP_KERNEL);
@@ -442,6 +450,12 @@ static int smb1357_probe(struct i2c_client *client)
 	ret = smb1357_disable(chg);
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot disable charging\n");
+	ret = regmap_read(chg->regmap, 0x23, &trim);
+	if (ret)
+		return dev_err_probe(dev, ret, "cannot read USB100 trim\n");
+	chg->usb100_broken = !!(trim & BIT(1));
+	if (chg->usb100_broken)
+		dev_warn(dev, "USB100 erratum: charging off until 500 mA explicitly selected\n");
 	cfg.drv_data = chg;
 	chg->psy = devm_power_supply_register(dev, &smb1357_desc, &cfg);
 	if (IS_ERR(chg->psy))
