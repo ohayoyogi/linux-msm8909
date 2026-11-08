@@ -13,3 +13,9 @@
 	};
 };
 &mdp3_lite { memory-region = <&mdp3_splash>; };
+
+/* Camera consumers must not drop the inherited DSI PLL I/O rail before probe. */
+&pm8916_l6 {
+	regulator-boot-on;
+	regulator-always-on;
+};

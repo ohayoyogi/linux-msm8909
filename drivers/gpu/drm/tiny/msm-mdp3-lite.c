@@ -40,6 +40,10 @@
 #define DMA_STRIDE 0x0c
 #define VIDEO_EN 0x00
 
+static int pack_pattern = -1;
+module_param(pack_pattern, int, 0444);
+MODULE_PARM_DESC(pack_pattern, "DMA pack pattern: -1 preserves lk2nd, 0..63 overrides");
+
 struct mdp3_pipe {
 	struct drm_crtc crtc;
 	struct drm_plane plane;
@@ -59,8 +63,8 @@ struct mdp3_lite {
 	struct completion flipped;
 	u32 addr, stride, cfg;
 	unsigned int pending;
-	bool asleep, failed;
-	struct drm_framebuffer *held_fb, *failed_fb;
+	bool asleep, sof_warned;
+	struct drm_framebuffer *held_fb;
 	u8 *cmd;
 	dma_addr_t cmd_dma;
 };
@@ -105,7 +109,7 @@ static void panel_power(struct mdp3_lite *m, bool on)
 {
 	int ret;
 
-	if (m->asleep == !on || m->failed)
+	if (m->asleep == !on)
 		return;
 	if (on) {
 		ret = dcs(m, 0x11, true);
@@ -130,20 +134,26 @@ static void panel_power(struct mdp3_lite *m, bool on)
 static irqreturn_t mdp3_irq(int irq, void *data)
 {
 	struct mdp3_lite *m = data;
-	u32 status = readl(m->mdp + IRQ_STATUS) & (SOF | UNDERFLOW);
+	u32 status;
 	bool done = false;
 	unsigned long flags;
 
-	if (!status)
+	/* Serialize raw-status polling against a late hardware IRQ. */
+	spin_lock_irqsave(&m->lock, flags);
+	status = readl(m->mdp + IRQ_STATUS) & (SOF | UNDERFLOW);
+	if (!status) {
+		spin_unlock_irqrestore(&m->lock, flags);
 		return IRQ_NONE;
+	}
 	writel(status, m->mdp + IRQ_CLEAR);
 	if (status & UNDERFLOW)
 		dev_warn_ratelimited(m->drm.dev, "scanout underflow\n");
 	if (status & SOF) {
-		spin_lock_irqsave(&m->lock, flags);
 		if (m->pending == 2) {
-			writel(m->cfg, m->dma + DMA_CFG);
-			writel(m->stride, m->dma + DMA_STRIDE);
+			if (readl(m->dma + DMA_CFG) != m->cfg)
+				writel(m->cfg, m->dma + DMA_CFG);
+			if (readl(m->dma + DMA_STRIDE) != m->stride)
+				writel(m->stride, m->dma + DMA_STRIDE);
 			dma_wmb();
 			writel(m->addr, m->dma + DMA_ADDR);
 			readl(m->dma + DMA_ADDR);
@@ -152,11 +162,11 @@ static irqreturn_t mdp3_irq(int irq, void *data)
 			m->pending = 0;
 			done = true;
 		}
-		spin_unlock_irqrestore(&m->lock, flags);
 		drm_crtc_handle_vblank(&m->pipe.crtc);
-		if (done)
-			complete(&m->flipped);
 	}
+	if (done)
+		complete(&m->flipped);
+	spin_unlock_irqrestore(&m->lock, flags);
 	return IRQ_HANDLED;
 }
 
@@ -168,13 +178,10 @@ static enum drm_mode_status mode_valid(struct drm_crtc *crtc,
 
 static int plane_check(struct drm_plane *plane, struct drm_atomic_commit *state)
 {
-	struct mdp3_lite *m = to_mdp3(plane->dev);
 	struct drm_plane_state *p = drm_atomic_get_new_plane_state(state, plane);
 	struct drm_crtc_state *c = p->crtc ? drm_atomic_get_new_crtc_state(state, p->crtc) : NULL;
 	int ret;
 
-	if (m->failed && p->fb)
-		return -EIO;
 	ret = drm_atomic_helper_check_plane_state(p, c, DRM_PLANE_NO_SCALING,
 						DRM_PLANE_NO_SCALING, false, false);
 	if (ret || !p->visible)
@@ -193,38 +200,62 @@ static void update(struct drm_plane *plane, struct drm_atomic_commit *state)
 	struct drm_pending_vblank_event *event;
 	unsigned long flags;
 
-	if (fb && !m->failed) {
+	if (fb) {
 		drm_framebuffer_get(fb);
 		reinit_completion(&m->flipped);
 		spin_lock_irqsave(&m->lock, flags);
 		m->addr = drm_fb_dma_get_gem_addr(fb, p, 0);
 		m->stride = fb->pitches[0];
 		/* Preserve output selection, dither, alignment and component depth. */
-		m->cfg = readl(m->dma + DMA_CFG) & ~(GENMASK(26, 25) | GENMASK(13, 8));
-		/* DRM RGB888 is B,G,R in memory; downstream MDP_RGB_888 is R,G,B. */
-		m->cfg |= (0x21 << 8) | (fb->format->format == DRM_FORMAT_XRGB8888 ? 2 << 25 : 0);
+		m->cfg = readl(m->dma + DMA_CFG) & ~GENMASK(26, 25);
+		if (pack_pattern >= 0)
+			m->cfg = (m->cfg & ~GENMASK(13, 8)) | (pack_pattern << 8);
+		m->cfg |= fb->format->format == DRM_FORMAT_XRGB8888 ? 2 << 25 : 0;
 		m->pending = 2;
 		spin_unlock_irqrestore(&m->lock, flags);
-		if (!wait_for_completion_timeout(&m->flipped, msecs_to_jiffies(150))) {
-			/* Stop fetching before helpers can release the previous GEM buffer. */
+		if (!wait_for_completion_timeout(&m->flipped, msecs_to_jiffies(50))) {
+			unsigned int tries;
+			bool applied;
+
+			if (!m->sof_warned) {
+				dev_warn(m->drm.dev, "SOF IRQ missing; polling/timer fallback, video stays on\n");
+				m->sof_warned = true;
+			}
+			/* Raw status can still expose SOF when the GIC IRQ is missing. */
+			for (tries = 0; tries < 500; tries++) {
+				mdp3_irq(0, m);
+				if (try_wait_for_completion(&m->flipped))
+					break;
+				usleep_range(100, 200);
+			}
 			spin_lock_irqsave(&m->lock, flags);
+			applied = m->pending != 2;
+			if (m->pending == 2 &&
+			    readl(m->dma + DMA_CFG) == m->cfg &&
+			    readl(m->dma + DMA_STRIDE) == m->stride) {
+				/* Address-only flips may tear without an observed SOF. */
+				dma_wmb();
+				writel(m->addr, m->dma + DMA_ADDR);
+				readl(m->dma + DMA_ADDR);
+				applied = true;
+			}
 			m->pending = 0;
-			writel(0, m->video + VIDEO_EN);
-			readl(m->video + VIDEO_EN);
-			m->failed = true;
 			spin_unlock_irqrestore(&m->lock, flags);
-			msleep(50);
-			dev_err(m->drm.dev, "SOF timeout: video stopped; reboot required\n");
+			/* Retain old and new buffers for two complete 60 Hz frames. */
+			msleep(34);
+			drm_crtc_handle_vblank(&pipe->crtc);
+			if (!applied) {
+				/* Never change format/stride without a real (possibly polled) SOF. */
+				dev_warn_ratelimited(m->drm.dev, "no SOF for source change; retaining previous scanout\n");
+				drm_framebuffer_put(fb);
+				goto send_event;
+			}
 		}
-		if (m->failed) {
-			/* Retain both candidates even if hardware did not quiesce. */
-			m->failed_fb = fb;
-		} else {
-			if (m->held_fb)
-				drm_framebuffer_put(m->held_fb);
-			m->held_fb = fb;
-		}
+		if (m->held_fb)
+			drm_framebuffer_put(m->held_fb);
+		m->held_fb = fb;
 	}
+send_event:
 	spin_lock_irqsave(&m->drm.event_lock, flags);
 	event = pipe->crtc.state->event;
 	pipe->crtc.state->event = NULL;
@@ -336,15 +367,6 @@ static const struct drm_driver mdp3_driver = {
 	.fops = &mdp3_fops, DRM_GEM_DMA_DRIVER_OPS,
 	.name = "msm-mdp3-lite", .desc = "MSM8909 splash handover", .major = 1,
 };
-static void release_power(void *data)
-{
-	struct mdp3_lite *m = data;
-
-	clk_bulk_disable_unprepare(m->nclks, m->clks);
-	regulator_bulk_disable(4, m->supplies);
-	pm_runtime_put_sync(m->drm.dev);
-	pm_runtime_disable(m->drm.dev);
-}
 static void stop_irq(void *data)
 {
 	struct mdp3_lite *m = data;
@@ -356,11 +378,13 @@ static int probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct mdp3_lite *m;
 	static const u32 formats[] = { DRM_FORMAT_XRGB8888, DRM_FORMAT_RGB888 };
-	int ret, irq;
+	int ret, irq, i;
 	struct device_node *np;
 	struct resource splash;
 	u32 addr, stride;
 
+	if (pack_pattern < -1 || pack_pattern > 63)
+		return -EINVAL;
 	m = devm_drm_dev_alloc(dev, &mdp3_driver, struct mdp3_lite, drm);
 	if (IS_ERR(m))
 		return PTR_ERR(m);
@@ -383,10 +407,10 @@ static int probe(struct platform_device *pdev)
 	m->supplies[1].supply = "vdd";
 	m->supplies[2].supply = "vddio";
 	m->supplies[3].supply = "vddio-pll";
-	ret = devm_regulator_bulk_get(dev, 4, m->supplies);
+	ret = regulator_bulk_get(dev, 4, m->supplies);
 	if (ret)
 		return dev_err_probe(dev, ret, "supplies\n");
-	m->nclks = devm_clk_bulk_get_all(dev, &m->clks);
+	m->nclks = clk_bulk_get_all(dev, &m->clks);
 	if (m->nclks < 0)
 		return m->nclks;
 	pm_runtime_enable(dev);
@@ -395,17 +419,22 @@ static int probe(struct platform_device *pdev)
 		pm_runtime_disable(dev);
 		return ret;
 	}
-	ret = regulator_bulk_enable(4, m->supplies);
-	if (ret)
-		goto put_pm;
-	ret = clk_bulk_prepare_enable(m->nclks, m->clks);
-	if (ret) {
-		regulator_bulk_disable(4, m->supplies);
-		goto put_pm;
+	/*
+	 * Deliberate lifetime holds, including probe failure and partial enable.
+	 * Bulk enable rollback/devres disable could extinguish lk2nd's scanout.
+	 * Non-devm handles and successful votes stay owned until reboot; no
+	 * cleanup may disable a rail/gate inherited from the bootloader.
+	 */
+	for (i = 0; i < ARRAY_SIZE(m->supplies); i++) {
+		ret = regulator_enable(m->supplies[i].consumer);
+		if (ret)
+			return dev_err_probe(dev, ret, "holding supply %d\n", i);
 	}
-	ret = devm_add_action_or_reset(dev, release_power, m);
-	if (ret)
-		return ret;
+	for (i = 0; i < m->nclks; i++) {
+		ret = clk_prepare_enable(m->clks[i].clk);
+		if (ret)
+			return dev_err_probe(dev, ret, "holding clock %d\n", i);
+	}
 	if (!(readl(m->video + VIDEO_EN) & 1) ||
 	    (readl(m->dma + DMA_CFG) & GENMASK(20, 19)) != (3 << 19) ||
 	    readl(m->dma + 4) != (854 << 16 | 480) ||
@@ -473,10 +502,6 @@ static int probe(struct platform_device *pdev)
 	dev_info(dev, "adopting splash addr=%08x stride=%u config=%08x\n",
 		 addr, stride, readl(m->dma + DMA_CFG));
 	return drm_dev_register(&m->drm, 0);
-put_pm:
-	pm_runtime_put_sync(dev);
-	pm_runtime_disable(dev);
-	return ret;
 }
 static void remove_driver(struct platform_device *pdev)
 {
@@ -490,10 +515,6 @@ static void remove_driver(struct platform_device *pdev)
 	if (readl_poll_timeout(m->mdp + 0x38, v, !(v & (BIT(6) | BIT(11))), 100, 100000)) {
 		dev_err(m->drm.dev, "DMA still busy; retaining scanout references\n");
 		return;
-	}
-	if (m->failed_fb) {
-		drm_framebuffer_put(m->failed_fb);
-		m->failed_fb = NULL;
 	}
 	if (m->held_fb) {
 		drm_framebuffer_put(m->held_fb);
