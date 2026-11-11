@@ -622,6 +622,13 @@ static int probe(struct platform_device *pdev)
 		return ret;
 	}
 	/*
+	 * Neither the panel nor the DSI PLL can be brought back from cold, so the
+	 * MDSS GDSC must stay on across system sleep: genpd would power it off once
+	 * this, its only device, is suspended. Keep the PM core away from us; the
+	 * engine and its clocks are already off while the display is blanked.
+	 */
+	dev_pm_syscore_device(dev, true);
+	/*
 	 * From here on lk2nd's scanout depends on our votes. Failing probe would
 	 * detach the device from its power domain (PD_FLAG_DETACH_POWER_OFF) and let
 	 * the MDSS GDSC collapse, so a failure only leaves us bound without DRM.
