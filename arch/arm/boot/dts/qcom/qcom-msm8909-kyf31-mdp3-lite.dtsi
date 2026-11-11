@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Experimental bootloader handover; deliberately disabled in the normal DT. */
+/* Adopts the MDP3/DSI pipeline the bootloader started; enabled by the board DT. */
 / {
 	mdp3_lite: display-controller@1a00000 {
 		compatible = "qcom,msm8909-mdp3-lite";

@@ -232,5 +232,5 @@ config DRM_MSM_MDP3_LITE
 	select DRM_KMS_HELPER
 	select DRM_GEM_DMA_HELPER
 	help
-	  Adopt an already running 480x854 MDP3/DSI video pipeline. No cold
-	  modeset or suspend support. Enable only in an explicit test DT.
+	  Adopt the 480x854 MDP3/DSI video pipeline the bootloader started
+	  (lk2nd on the Kyocera KYF31). No cold modeset or suspend support.

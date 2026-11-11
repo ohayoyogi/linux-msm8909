@@ -24,37 +24,22 @@
 		mmc1 = &sdhc_2;
 	};
 
-	chosen {
-		#address-cells = <1>;
-		#size-cells = <1>;
-		ranges;
-
-		/*
-		 * lk2nd fills in reg/size/format and enables it (lk2nd.pass-simplefb). The
-		 * resources keep the display that lk2nd set up powered once unused power
-		 * domains, clocks and regulators are switched off.
-		 */
-		framebuffer0: framebuffer {
-			compatible = "simple-framebuffer";
-			power-domains = <&gcc MDSS_GDSC>;
-			clocks = <&gcc GCC_MDSS_AHB_CLK>,
-				 <&gcc GCC_MDSS_AXI_CLK>,
-				 <&gcc GCC_MDSS_VSYNC_CLK>,
-				 <&gcc GCC_MDSS_MDP_CLK>;
-			vdda-supply = <&pm8916_l2>;
-			vdd-supply = <&pm8916_l17>;
-			vddio-supply = <&pm8916_l15>;
-			/* The DSI PLL's vddio (stock mdss_dsi_pll_8909), shared with the camera's DOVDD:
-			 * without a vote here the camera turning it off stops the DSI clocks. */
-			vddio-pll-supply = <&pm8916_l6>;
-			status = "disabled";
-		};
-	};
+	/* lk2nd fills in the command line and the initramfs */
+	chosen { };
 
 	reserved-memory {
 		/* Reserved by the stock firmware ("kc_region"); not used by Linux */
 		kc@8da00000 {
 			reg = <0x8da00000 0x600000>;
+			no-map;
+		};
+
+		/*
+		 * The boot splash lk2nd scans out (IBUF_ADDR 0x83200000), which the display
+		 * driver adopts: the stock splash area.
+		 */
+		mdp3_splash: splash@83000000 {
+			reg = <0x83000000 0xc00000>;
 			no-map;
 		};
 
@@ -108,17 +93,6 @@
 					      <3604000 2>,
 					      <3544000 1>,
 					      <3400000 0>;
-	};
-
-	/*
-	 * The panel's power: DCS display off / sleep in and back through the DSI host lk2nd
-	 * left running (MDP3 has no DRM driver), following the blanking of the main display.
-	 */
-	panel-power@1ac8000 {
-		compatible = "qcom,dsi-dcs-lcd-power";
-		reg = <0x01ac8000 0x300>;
-		backlight = <&backlight>;
-		display = <&framebuffer0>;
 	};
 
 	/* The camera's DVDD comes from an LDO enabled by GPIO 23 (stock "vcamd_ldo_en") */
@@ -648,3 +622,19 @@
 };
 
 #include "qcom-msm8909-kyf31-mdp3-lite.dtsi"
+
+/* The display: the MDP3/DSI video pipeline lk2nd started, adopted by msm-mdp3-lite */
+&mdp3_lite {
+	memory-region = <&mdp3_splash>;
+	status = "okay";
+};
+
+/*
+ * The DSI PLL's vddio (stock mdss_dsi_pll_8909) is shared with the camera's DOVDD and
+ * the I2C pull-ups: the camera turning it off before the display driver takes its vote
+ * stops the DSI clocks, and the panel goes dark.
+ */
+&pm8916_l6 {
+	regulator-boot-on;
+	regulator-always-on;
+};
