@@ -381,7 +381,7 @@ static int adopt(struct platform_device *pdev, struct mdp3_lite *m)
 	int ret, irq, i;
 	struct device_node *np;
 	struct resource splash;
-	u32 addr, stride;
+	u32 addr, stride, v;
 
 	/*
 	 * Deliberate lifetime holds, including probe failure and partial enable.
@@ -404,6 +404,19 @@ static int adopt(struct platform_device *pdev, struct mdp3_lite *m)
 	    readl(m->dma + 4) != (854 << 16 | 480) ||
 	    !(readl(m->dsi + 4) & BIT(1)))
 		return dev_err_probe(dev, -ENODEV, "480x854 bootloader video required\n");
+	/*
+	 * On some boots the bootloader leaves the pipeline configured but stalled
+	 * (dark panel, DSI video engine stuck busy, no VIDEO_DONE). Require a
+	 * start of frame before taking over, so that such a boot stays degraded
+	 * instead of waiting on vblanks that never come.
+	 */
+	writel(SOF, m->mdp + IRQ_CLEAR);
+	if (readl_poll_timeout(m->mdp + IRQ_STATUS, v, v & SOF, 1000, 100000)) {
+		dev_err(dev, "inherited video stalled: status=%08x display=%08x dsi_status=%08x dma_cfg=%08x\n",
+			readl(m->mdp + IRQ_STATUS), readl(m->mdp + 0x38),
+			readl(m->dsi + 8), readl(m->dma + DMA_CFG));
+		return -EIO;
+	}
 	/* A disabled simplefb cannot reserve memory without lk2nd's handoff. */
 	np = of_parse_phandle(dev->of_node, "memory-region", 0);
 	ret = np ? of_address_to_resource(np, 0, &splash) : -EINVAL;
@@ -541,12 +554,23 @@ static void remove_driver(struct platform_device *pdev)
 		m->held_fb = NULL;
 	}
 }
+/* Leave the panel asleep for the next bootloader, as after a stock shutdown. */
+static void shutdown_driver(struct platform_device *pdev)
+{
+	struct mdp3_lite *m = platform_get_drvdata(pdev);
+
+	if (!m || m->degraded)
+		return;
+	drm_atomic_helper_shutdown(&m->drm);
+	/* Before the first userspace commit the CRTC state is off but the panel is on. */
+	panel_power(m, false);
+}
 static const struct of_device_id mdp3_match[] = {
 	{ .compatible = "qcom,msm8909-mdp3-lite" }, { }
 };
 MODULE_DEVICE_TABLE(of, mdp3_match);
 static struct platform_driver mdp3_platform = {
-	.probe = probe, .remove = remove_driver,
+	.probe = probe, .remove = remove_driver, .shutdown = shutdown_driver,
 	.driver = { .name = "msm-mdp3-lite", .of_match_table = mdp3_match,
 		    .suppress_bind_attrs = true },
 };
