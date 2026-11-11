@@ -228,7 +228,7 @@
 			MATRIX_KEY(2, 0, KEY_3)
 			MATRIX_KEY(2, 1, KEY_6)
 			MATRIX_KEY(2, 2, KEY_9)
-			MATRIX_KEY(2, 3, 253) /* "#"; no name in input-event-codes.h */
+			MATRIX_KEY(2, 3, KEY_NUMERIC_POUND)
 			MATRIX_KEY(2, 4, KEY_CLEAR)
 			MATRIX_KEY(3, 5, KEY_ENTER)
 			MATRIX_KEY(3, 6, KEY_UP)
