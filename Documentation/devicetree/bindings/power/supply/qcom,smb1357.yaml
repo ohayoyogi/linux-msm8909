@@ -21,6 +21,10 @@ properties:
   reg:
     maxItems: 1
 
+  power-supplies:
+    maxItems: 1
+    description: USB gadget supply reporting the negotiated current budget.
+
   io-channels:
     maxItems: 1
     description: PM8916 VADC battery thermistor channel 0x30.
