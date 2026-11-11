@@ -276,6 +276,8 @@
 /* The side (manner) key; stock reports the unnamed code 254, which libinput drops. */
 &pm8916_resin {
 	linux,code = <KEY_CAMERA>;
+	/* Reachable with the phone closed: shows the clock on the outer display */
+	wakeup-source;
 	status = "okay";
 };
 
