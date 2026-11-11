@@ -2365,9 +2365,15 @@ static int udc_start(struct ci_hdrc *ci)
 				     ci->platdata->pins_device);
 
 	if (IS_REACHABLE(CONFIG_POWER_SUPPLY)) {
+		/*
+		 * Not a wakeup source: a budget change while the system goes
+		 * to sleep would abort the suspend. The charger sees cable
+		 * events through its own interrupt.
+		 */
 		struct power_supply_config cfg = {
 			.drv_data = ci,
 			.fwnode = dev_fwnode(dev->parent),
+			.no_wakeup_source = true,
 		};
 
 		ci->usb_current_desc->name = dev_name(dev);
