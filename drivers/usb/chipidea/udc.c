@@ -16,6 +16,7 @@
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/pm_runtime.h>
+#include <linux/power_supply.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/usb/ch9.h>
 #include <linux/usb/gadget.h>
@@ -49,6 +50,30 @@ ctrl_endpt_in_desc = {
 	.bmAttributes    = USB_ENDPOINT_XFER_CONTROL,
 	.wMaxPacketSize  = cpu_to_le16(CTRL_PAYLOAD_MAX),
 };
+
+/* Expose the gadget's negotiated budget without depending on a charger. */
+static const enum power_supply_property ci_usb_current_props[] = {
+	POWER_SUPPLY_PROP_CURRENT_MAX,
+};
+
+static int ci_usb_current_get(struct power_supply *psy,
+			      enum power_supply_property prop,
+			      union power_supply_propval *val)
+{
+	struct ci_hdrc *ci = power_supply_get_drvdata(psy);
+
+	if (prop != POWER_SUPPLY_PROP_CURRENT_MAX)
+		return -EINVAL;
+	val->intval = READ_ONCE(ci->usb_draw) * 1000;
+	return 0;
+}
+
+static void ci_usb_current_changed(struct ci_hdrc *ci, unsigned int ma)
+{
+	WRITE_ONCE(ci->usb_draw, ma);
+	if (IS_REACHABLE(CONFIG_POWER_SUPPLY) && ci->usb_current)
+		power_supply_changed(ci->usb_current);
+}
 
 static int reprime_dtd(struct ci_hdrc *ci, struct ci_hw_ep *hwep,
 		       struct td_node *node);
@@ -1019,6 +1044,7 @@ static int _gadget_stop_activity(struct usb_gadget *gadget)
 	}
 
 	spin_lock_irqsave(&ci->lock, flags);
+	ci_usb_current_changed(ci, 0);
 	ci->gadget.speed = USB_SPEED_UNKNOWN;
 	ci->remote_wakeup = 0;
 	ci->suspended = 0;
@@ -1954,9 +1980,10 @@ static int ci_udc_vbus_draw(struct usb_gadget *_gadget, unsigned ma)
 {
 	struct ci_hdrc *ci = container_of(_gadget, struct ci_hdrc, gadget);
 
+	ci_usb_current_changed(ci, ma);
 	if (ci->usb_phy)
 		return usb_phy_set_power(ci->usb_phy, ma);
-	return -ENOTSUPP;
+	return 0;
 }
 
 static int ci_udc_selfpowered(struct usb_gadget *_gadget, int is_on)
@@ -2252,6 +2279,7 @@ static irqreturn_t udc_irq(struct ci_hdrc *ci)
 					spin_lock(&ci->lock);
 				}
 				ci->suspended = 0;
+				ci_usb_current_changed(ci, ci->gadget.mA);
 				usb_gadget_set_state(&ci->gadget,
 						ci->resume_state);
 			}
@@ -2262,6 +2290,7 @@ static irqreturn_t udc_irq(struct ci_hdrc *ci)
 
 		if ((USBi_SLI & intr) && !(ci->suspended)) {
 			ci->suspended = 1;
+			ci_usb_current_changed(ci, 0);
 			ci->resume_state = ci->gadget.state;
 			if (ci->gadget.speed != USB_SPEED_UNKNOWN &&
 			    ci->driver->suspend) {
@@ -2335,6 +2364,21 @@ static int udc_start(struct ci_hdrc *ci)
 		pinctrl_select_state(ci->platdata->pctl,
 				     ci->platdata->pins_device);
 
+	if (IS_REACHABLE(CONFIG_POWER_SUPPLY)) {
+		struct power_supply_config cfg = {
+			.drv_data = ci,
+			.fwnode = dev_fwnode(dev->parent),
+		};
+
+		ci->usb_current_desc->name = dev_name(dev);
+		ci->usb_current = power_supply_register(dev,
+						       ci->usb_current_desc, &cfg);
+		if (IS_ERR(ci->usb_current)) {
+			dev_warn(dev, "USB current supply unavailable: %ld\n",
+				 PTR_ERR(ci->usb_current));
+			ci->usb_current = NULL;
+		}
+	}
 	retval = usb_add_gadget_udc(dev, &ci->gadget);
 	if (retval)
 		goto destroy_eps;
@@ -2343,6 +2387,10 @@ static int udc_start(struct ci_hdrc *ci)
 	return retval;
 
 destroy_eps:
+	if (IS_REACHABLE(CONFIG_POWER_SUPPLY) && ci->usb_current) {
+		power_supply_unregister(ci->usb_current);
+		ci->usb_current = NULL;
+	}
 	destroy_eps(ci);
 free_pools:
 	dma_pool_destroy(ci->td_pool);
@@ -2360,6 +2408,11 @@ static void udc_stop(struct ci_hdrc *ci)
 	ci_udc_enable_vbus_irq(ci, false);
 	usb_del_gadget_udc(&ci->gadget);
 	ci->vbus_active = 0;
+	ci_usb_current_changed(ci, 0);
+	if (IS_REACHABLE(CONFIG_POWER_SUPPLY) && ci->usb_current) {
+		power_supply_unregister(ci->usb_current);
+		ci->usb_current = NULL;
+	}
 
 	destroy_eps(ci);
 
@@ -2374,6 +2427,7 @@ static void udc_stop(struct ci_hdrc *ci)
 #ifdef CONFIG_PM_SLEEP
 static void udc_suspend(struct ci_hdrc *ci)
 {
+	ci_usb_current_changed(ci, 0);
 	/*
 	 * Set OP_ENDPTLISTADDR to be non-zero for
 	 * checking if controller resume from power lost
@@ -2401,6 +2455,7 @@ static void udc_resume(struct ci_hdrc *ci, bool power_lost)
 	/* Restore value 0 if it was set for power lost check */
 	if (hw_read(ci, OP_ENDPTLISTADDR, ~0) == 0xFFFFFFFF)
 		hw_write(ci, OP_ENDPTLISTADDR, ~0, 0);
+	ci_usb_current_changed(ci, ci->suspended ? 0 : ci->gadget.mA);
 }
 #endif
 
@@ -2430,6 +2485,16 @@ int ci_hdrc_gadget_init(struct ci_hdrc *ci)
 	rdrv->irq	= udc_irq;
 	rdrv->name	= "gadget";
 
+	if (IS_REACHABLE(CONFIG_POWER_SUPPLY)) {
+		ci->usb_current_desc = devm_kzalloc(ci->dev,
+						 sizeof(*ci->usb_current_desc), GFP_KERNEL);
+		if (!ci->usb_current_desc)
+			return -ENOMEM;
+		ci->usb_current_desc->type = POWER_SUPPLY_TYPE_USB;
+		ci->usb_current_desc->properties = ci_usb_current_props;
+		ci->usb_current_desc->num_properties = ARRAY_SIZE(ci_usb_current_props);
+		ci->usb_current_desc->get_property = ci_usb_current_get;
+	}
 	ci->roles[CI_ROLE_GADGET] = rdrv;
 
 	/* Pull down DP for possible charger detection */

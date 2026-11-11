@@ -418,6 +418,7 @@
 
 	charger: charger@1c {
 		compatible = "qcom,smb1357";
+		power-supplies = <&usb>;
 		io-channels = <&pm8916_vadc 0x30>;
 		io-channel-names = "batt-therm";
 		#cooling-cells = <2>;

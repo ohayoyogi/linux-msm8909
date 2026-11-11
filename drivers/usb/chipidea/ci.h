@@ -234,6 +234,9 @@ struct ci_hdrc {
 	struct dma_pool			*qh_pool;
 	struct dma_pool			*td_pool;
 
+	struct power_supply		*usb_current;
+	struct power_supply_desc	*usb_current_desc;
+	unsigned int			usb_draw;
 	struct usb_gadget		gadget;
 	struct usb_gadget_driver	*driver;
 	enum usb_device_state		resume_state;

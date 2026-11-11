@@ -46,6 +46,8 @@ struct smb1357 {
 	struct mutex lock;
 	unsigned long cooling;
 	int input_ua;
+	int negotiated_ua;
+	int input_ceiling;
 	int temp;
 	bool temp_valid;
 	bool stopping;
@@ -88,6 +90,17 @@ static int smb1357_temperature(struct smb1357 *chg, int *temp)
 	return -ERANGE;
 }
 
+/* DCP uses the stock OEM cap; all data ports stay at USB2 500 mA. */
+static int smb1357_input_budget(bool online, unsigned int port, int usb_ua,
+				bool stopping)
+{
+	if (!online || stopping)
+		return 100000;
+	if (port == SMB1357_DCP)
+		return 1200000;
+	return usb_ua >= 500000 ? 500000 : 100000;
+}
+
 /* Must be called with lock held. Disable before changing any limits. */
 static int smb1357_disable(struct smb1357 *chg)
 {
@@ -98,7 +111,8 @@ static int smb1357_disable(struct smb1357 *chg)
 	chg->applied = -1;
 	ret = regmap_update_bits(chg->regmap, 0x40, BIT(6), BIT(6)) ?:
 	      regmap_update_bits(chg->regmap, 0x42, BIT(1) | BIT(0), 0) ?:
-	      regmap_update_bits(chg->regmap, 0x14, BIT(7) | BIT(6), 0);
+	      regmap_update_bits(chg->regmap, 0x14, BIT(7) | BIT(6), 0) ?:
+	      regmap_update_bits(chg->regmap, 0x41, 0x07, BIT(2) | 2);
 	return ret;
 }
 
@@ -134,7 +148,7 @@ static int smb1357_control(struct smb1357 *chg)
 			code = 8; /* 420 mA */
 		voltage = 35; /* 4200 mV */
 	}
-	config = code | (voltage << 8) | ((chg->input_ua == 500000) << 16);
+	config = code | (voltage << 8) | ((chg->input_ua / 100000) << 16);
 	/* A power-on reset clears volatile write permission and invalidates limits. */
 	if (!(permission & BIT(6)))
 		chg->applied = -1;
@@ -155,10 +169,12 @@ static int smb1357_control(struct smb1357 *chg)
 	      /* Stock 768 minute safety timer, bit 5 clear enables it. */
 	      regmap_update_bits(chg->regmap, 0x16, 0x2c, 0x08) ?:
 	      /* Also bound APSD-controlled current on USB100 erratum silicon. */
-	      regmap_update_bits(chg->regmap, 0x0c, 0x1f, 4) ?:
+	      regmap_update_bits(chg->regmap, 0x0c, 0x1f,
+				 chg->input_ua == 1200000 ? 25 : 4) ?:
 	      regmap_update_bits(chg->regmap, 0x41, 0x07,
 		(chg->usb100_broken ? 0 : BIT(2)) |
-		(chg->input_ua == 100000 ? 2 : 0)) ?:
+		(chg->input_ua == 100000 ? 2 :
+		 chg->input_ua == 1200000 ? 1 : 0)) ?:
 	      regmap_update_bits(chg->regmap, 0x42, BIT(1), BIT(1));
 	if (ret)
 		goto fail;
@@ -352,9 +368,24 @@ static int smb1357_get_property(struct power_supply *psy, enum power_supply_prop
 static void smb1357_poll(struct work_struct *work)
 {
 	struct smb1357 *chg = container_of(work, struct smb1357, poll.work);
-	int online, status, type;
+	int online, status, type, budget = 0;
+	unsigned int port = 0;
+	union power_supply_propval val;
 
 	mutex_lock(&chg->lock);
+	if (!readonly) {
+		/* Failed status/budget reads revoke permission to raise the input. */
+		online = 0;
+		if (smb1357_status(chg, &online, &status, &type) ||
+		    regmap_read(chg->regmap, SMB1357_STATUS_5, &port))
+			online = 0;
+		if (!power_supply_get_property_from_supplier(chg->psy,
+						POWER_SUPPLY_PROP_CURRENT_MAX, &val))
+			budget = val.intval;
+		chg->negotiated_ua = smb1357_input_budget(online, port, budget,
+							  chg->stopping);
+		chg->input_ua = min(chg->negotiated_ua, chg->input_ceiling);
+	}
 	if (smb1357_control(chg))
 		dev_warn_ratelimited(chg->psy->dev.parent, "charge control failed; charging disabled if I2C reachable\n");
 	mutex_unlock(&chg->lock);
@@ -362,7 +393,8 @@ static void smb1357_poll(struct work_struct *work)
 		extcon_set_state_sync(chg->extcon, EXTCON_USB, online);
 	power_supply_changed(chg->psy);
 
-	schedule_delayed_work(&chg->poll, SMB1357_POLL);
+	if (READ_ONCE(chg->ready) && !READ_ONCE(chg->stopping))
+		schedule_delayed_work(&chg->poll, SMB1357_POLL);
 }
 
 static int smb1357_set_property(struct power_supply *psy,
@@ -377,7 +409,8 @@ static int smb1357_set_property(struct power_supply *psy,
 	    (val->intval != 100000 && val->intval != 500000))
 		return -EINVAL;
 	mutex_lock(&chg->lock);
-	chg->input_ua = val->intval;
+	chg->input_ceiling = val->intval;
+	chg->input_ua = min(chg->negotiated_ua, chg->input_ceiling);
 	ret = smb1357_control(chg);
 	mutex_unlock(&chg->lock);
 	power_supply_changed(psy);
@@ -402,8 +435,19 @@ static const enum power_supply_property smb1357_props[] = {
 	POWER_SUPPLY_PROP_USB_TYPE,
 };
 
+static void smb1357_external_power_changed(struct power_supply *psy)
+{
+	struct smb1357 *chg = power_supply_get_drvdata(psy);
+
+	mutex_lock(&chg->lock);
+	if (chg->ready && !chg->stopping)
+		mod_delayed_work(system_wq, &chg->poll, 0);
+	mutex_unlock(&chg->lock);
+}
+
 static const struct power_supply_desc smb1357_desc = {
 	.name = "smb1357",
+	.external_power_changed = smb1357_external_power_changed,
 	.type = POWER_SUPPLY_TYPE_USB,
 	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_SDP) | BIT(POWER_SUPPLY_USB_TYPE_DCP) |
 		     BIT(POWER_SUPPLY_USB_TYPE_CDP) | BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN),
@@ -424,10 +468,12 @@ static void smb1357_stop(void *data)
 {
 	struct smb1357 *chg = data;
 
-	cancel_delayed_work_sync(&chg->poll);
 	mutex_lock(&chg->lock);
 	chg->stopping = true;
 	WRITE_ONCE(chg->ready, false);
+	mutex_unlock(&chg->lock);
+	cancel_delayed_work_sync(&chg->poll);
+	mutex_lock(&chg->lock);
 	smb1357_disable(chg);
 	mutex_unlock(&chg->lock);
 }
@@ -473,6 +519,8 @@ static int smb1357_probe(struct i2c_client *client)
 		return -ENOMEM;
 	mutex_init(&chg->lock);
 	chg->input_ua = 100000;
+	chg->negotiated_ua = 100000;
+	chg->input_ceiling = 1200000;
 	chg->applied = -1;
 	chg->therm = devm_iio_channel_get(dev, "batt-therm");
 	if (IS_ERR(chg->therm))
@@ -539,9 +587,12 @@ static int smb1357_suspend(struct device *dev)
 	struct smb1357 *chg = dev_get_drvdata(dev);
 	int ret;
 
-	cancel_delayed_work_sync(&chg->poll);
 	mutex_lock(&chg->lock);
 	chg->stopping = true;
+	mutex_unlock(&chg->lock);
+	cancel_delayed_work_sync(&chg->poll);
+	mutex_lock(&chg->lock);
+	chg->input_ua = 100000;
 	ret = smb1357_disable(chg);
 	if (ret) {
 		chg->stopping = false;
