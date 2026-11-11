@@ -297,8 +297,10 @@
 	status = "okay";
 };
 
+/* The side (manner) key; stock reports the unnamed code 254, which libinput drops. */
 &pm8916_resin {
-	status = "disabled";
+	linux,code = <KEY_CAMERA>;
+	status = "okay";
 };
 
 &sdhc_1 {
