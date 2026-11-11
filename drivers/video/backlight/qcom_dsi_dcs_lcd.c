@@ -123,6 +123,19 @@ static void dsi_dcs_backlight(struct dsi_dcs_lcd *p, bool on)
 	backlight_update_status(p->backlight);
 }
 
+/* Backlight off, then display off and sleep in; the caller holds the lock. */
+static int dsi_dcs_panel_off(struct dsi_dcs_lcd *p)
+{
+	int ret;
+
+	dsi_dcs_backlight(p, false);
+	ret = dsi_dcs_send(p, MIPI_DCS_SET_DISPLAY_OFF, false);
+	msleep(20);
+	ret = ret ?: dsi_dcs_send(p, MIPI_DCS_ENTER_SLEEP_MODE, false);
+	msleep(100);
+	return ret;
+}
+
 static int dsi_dcs_set_power(struct lcd_device *lcd, int power)
 {
 	struct dsi_dcs_lcd *p = lcd_get_data(lcd);
@@ -143,11 +156,7 @@ static int dsi_dcs_set_power(struct lcd_device *lcd, int power)
 		if (!ret)
 			dsi_dcs_backlight(p, true);
 	} else if (!on && was) {
-		dsi_dcs_backlight(p, false);
-		ret = dsi_dcs_send(p, MIPI_DCS_SET_DISPLAY_OFF, false);
-		msleep(20);
-		ret = ret ?: dsi_dcs_send(p, MIPI_DCS_ENTER_SLEEP_MODE, false);
-		msleep(100);
+		ret = dsi_dcs_panel_off(p);
 		/* The panel may still be showing the image: don't leave it unlit */
 		if (ret)
 			dsi_dcs_backlight(p, true);
@@ -224,8 +233,27 @@ static int dsi_dcs_lcd_probe(struct platform_device *pdev)
 			return ret;
 	}
 
+	platform_set_drvdata(pdev, p);
 	lcd = devm_lcd_device_register(dev, "panel", dev, p, &dsi_dcs_lcd_ops);
 	return PTR_ERR_OR_ZERO(lcd);
+}
+
+/*
+ * Put the panel to sleep before a reboot or power off, so that the next
+ * bootloader finds it switched off, as after a stock shutdown, rather than
+ * cut off in the middle of video. This applies even while continuous splash
+ * is still preserved.
+ */
+static void dsi_dcs_lcd_shutdown(struct platform_device *pdev)
+{
+	struct dsi_dcs_lcd *p = platform_get_drvdata(pdev);
+
+	if (!p)
+		return;
+	mutex_lock(&p->lock);
+	if (p->power == LCD_POWER_ON && !dsi_dcs_panel_off(p))
+		p->power = LCD_POWER_OFF;
+	mutex_unlock(&p->lock);
 }
 
 static const struct of_device_id dsi_dcs_lcd_of_match[] = {
@@ -240,6 +268,7 @@ static struct platform_driver dsi_dcs_lcd_driver = {
 		.of_match_table = dsi_dcs_lcd_of_match,
 	},
 	.probe = dsi_dcs_lcd_probe,
+	.shutdown = dsi_dcs_lcd_shutdown,
 };
 module_platform_driver(dsi_dcs_lcd_driver);
 
