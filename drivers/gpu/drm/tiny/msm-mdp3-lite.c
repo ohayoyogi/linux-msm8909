@@ -39,6 +39,11 @@
 #define DMA_ADDR 0x08
 #define DMA_STRIDE 0x0c
 #define VIDEO_EN 0x00
+#define MDP_DISPLAY_STATUS 0x38
+#define DMA_BUSY (BIT(6) | BIT(11))
+/* Clocks in DT order: ahb, axi, mdp, vsync, byte0, esc0, pclk0 */
+#define NUM_CLKS 7
+static const int gated_clks[] = { 2, 3, 4, 6 };	/* mdp, vsync, byte0, pclk0 */
 
 static int pack_pattern = -1;
 module_param(pack_pattern, int, 0444);
@@ -65,6 +70,14 @@ struct mdp3_lite {
 	u32 addr, stride, cfg;
 	unsigned int pending;
 	bool asleep, sof_warned;
+	/*
+	 * Blanked: the video engine is stopped and its clocks are off. No register
+	 * of the MDP or the DSI host may be touched then (an access hangs the bus),
+	 * so a flip only records the buffer for enable() to program.
+	 */
+	bool gated, can_gate, dma_dirty;
+	u32 base_cfg;
+	int irq;
 	struct drm_framebuffer *held_fb;
 	u8 *cmd;
 	dma_addr_t cmd_dma;
@@ -192,6 +205,16 @@ static int plane_check(struct drm_plane *plane, struct drm_atomic_commit *state)
 	return 0;
 }
 
+/* Preserve output selection, dither, alignment and component depth (as lk2nd set them). */
+static u32 dma_cfg(struct mdp3_lite *m, struct drm_framebuffer *fb)
+{
+	u32 cfg = m->base_cfg;
+
+	if (pack_pattern >= 0)
+		cfg = (cfg & ~GENMASK(13, 8)) | (pack_pattern << 8);
+	return cfg | (fb->format->format == DRM_FORMAT_XRGB8888 ? 2 << 25 : 0);
+}
+
 static void update(struct drm_plane *plane, struct drm_atomic_commit *state)
 {
 	struct mdp3_lite *m = to_mdp3(plane->dev);
@@ -201,17 +224,27 @@ static void update(struct drm_plane *plane, struct drm_atomic_commit *state)
 	struct drm_pending_vblank_event *event;
 	unsigned long flags;
 
+	if (fb && m->gated) {
+		drm_framebuffer_get(fb);
+		spin_lock_irqsave(&m->lock, flags);
+		m->addr = drm_fb_dma_get_gem_addr(fb, p, 0);
+		m->stride = fb->pitches[0];
+		m->cfg = dma_cfg(m, fb);
+		m->dma_dirty = true;
+		spin_unlock_irqrestore(&m->lock, flags);
+		/* Nothing scans out while blanked: the old buffer can go now. */
+		if (m->held_fb)
+			drm_framebuffer_put(m->held_fb);
+		m->held_fb = fb;
+		goto send_event;
+	}
 	if (fb) {
 		drm_framebuffer_get(fb);
 		reinit_completion(&m->flipped);
 		spin_lock_irqsave(&m->lock, flags);
 		m->addr = drm_fb_dma_get_gem_addr(fb, p, 0);
 		m->stride = fb->pitches[0];
-		/* Preserve output selection, dither, alignment and component depth. */
-		m->cfg = readl(m->dma + DMA_CFG) & ~GENMASK(26, 25);
-		if (pack_pattern >= 0)
-			m->cfg = (m->cfg & ~GENMASK(13, 8)) | (pack_pattern << 8);
-		m->cfg |= fb->format->format == DRM_FORMAT_XRGB8888 ? 2 << 25 : 0;
+		m->cfg = dma_cfg(m, fb);
 		m->pending = 2;
 		spin_unlock_irqrestore(&m->lock, flags);
 		if (!wait_for_completion_timeout(&m->flipped, msecs_to_jiffies(50))) {
@@ -265,11 +298,66 @@ send_event:
 	spin_unlock_irqrestore(&m->drm.event_lock, flags);
 }
 
+/*
+ * Blank: with the panel asleep, stop the video engine (no more scanout reads from
+ * memory) and switch off the clocks that only it and the DSI link use. The bus
+ * clocks (ahb, axi) and esc0 stay on. Checked on the KYF31: the engine restarts
+ * at the same timing once the clocks are back, and the panel shows the picture.
+ */
+static void video_off(struct mdp3_lite *m)
+{
+	u32 v;
+	int i;
+
+	if (m->gated || !m->can_gate)
+		return;
+	writel(0, m->video + VIDEO_EN);
+	if (readl_poll_timeout(m->mdp + MDP_DISPLAY_STATUS, v, !(v & DMA_BUSY), 100, 100000)) {
+		dev_warn(m->drm.dev, "DMA still busy after video off; keeping clocks on\n");
+		writel(1, m->video + VIDEO_EN);
+		return;
+	}
+	disable_irq(m->irq);
+	for (i = 0; i < ARRAY_SIZE(gated_clks); i++)
+		clk_disable_unprepare(m->clks[gated_clks[i]].clk);
+	m->gated = true;
+}
+
+static void video_on(struct mdp3_lite *m)
+{
+	unsigned long flags;
+	u32 v;
+	int i;
+
+	if (!m->gated)
+		return;
+	for (i = ARRAY_SIZE(gated_clks) - 1; i >= 0; i--)
+		WARN_ON(clk_prepare_enable(m->clks[gated_clks[i]].clk));
+	m->gated = false;
+	spin_lock_irqsave(&m->lock, flags);
+	/* Stopped engine: a new buffer can be programmed directly. */
+	if (m->dma_dirty) {
+		writel(m->cfg, m->dma + DMA_CFG);
+		writel(m->stride, m->dma + DMA_STRIDE);
+		dma_wmb();
+		writel(m->addr, m->dma + DMA_ADDR);
+		m->dma_dirty = false;
+	}
+	m->pending = 0;
+	writel(SOF | UNDERFLOW, m->mdp + IRQ_CLEAR);
+	spin_unlock_irqrestore(&m->lock, flags);
+	writel(1, m->video + VIDEO_EN);
+	if (readl_poll_timeout(m->mdp + IRQ_STATUS, v, v & SOF, 1000, 100000))
+		dev_err(m->drm.dev, "no SOF after video on: dsi_status=%08x\n", readl(m->dsi + 8));
+	enable_irq(m->irq);
+}
+
 static void enable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
 {
 	struct mdp3_lite *m = to_mdp3(crtc->dev);
 	const struct drm_vblank_crtc_config config = { .offdelay_ms = 0 };
 
+	video_on(m);
 	/* Software counting must stay active because SOF is never hardware-masked. */
 	drm_crtc_vblank_on_config(crtc, &config);
 	panel_power(m, true);
@@ -277,8 +365,13 @@ static void enable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
 
 static void disable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
 {
-	panel_power(to_mdp3(crtc->dev), false);
+	struct mdp3_lite *m = to_mdp3(crtc->dev);
+
+	panel_power(m, false);
 	drm_crtc_vblank_off(crtc);
+	/* Only with the panel really asleep: an awake panel would show garbage. */
+	if (m->asleep)
+		video_off(m);
 }
 
 static int crtc_check(struct drm_crtc *crtc, struct drm_atomic_commit *state)
@@ -467,6 +560,12 @@ static int adopt(struct platform_device *pdev, struct mdp3_lite *m)
 		return irq;
 	writel(0, m->mdp + IRQ_EN);
 	writel(SOF | UNDERFLOW, m->mdp + IRQ_CLEAR);
+	m->irq = irq;
+	m->base_cfg = readl(m->dma + DMA_CFG) & ~GENMASK(26, 25);
+	m->can_gate = m->nclks == NUM_CLKS;
+	if (!m->can_gate)
+		dev_warn(dev, "%d clocks, expected %d: no clock gating while blanked\n",
+			 m->nclks, NUM_CLKS);
 	ret = devm_request_irq(dev, irq, mdp3_irq, 0, dev_name(dev), m);
 	if (ret)
 		return ret;
@@ -543,6 +642,8 @@ static void remove_driver(struct platform_device *pdev)
 		return;
 	drm_dev_unplug(&m->drm);
 	drm_atomic_helper_shutdown(&m->drm);
+	/* Registers are only reachable with the clocks on; the engine restarts. */
+	video_on(m);
 	/* DMA must not outlive GEM buffers on unbind. */
 	writel(0, m->video + VIDEO_EN);
 	if (readl_poll_timeout(m->mdp + 0x38, v, !(v & (BIT(6) | BIT(11))), 100, 100000)) {
@@ -562,6 +663,11 @@ static void shutdown_driver(struct platform_device *pdev)
 	if (!m || m->degraded)
 		return;
 	drm_atomic_helper_shutdown(&m->drm);
+	/*
+	 * Hand the next bootloader what it has always found: the video engine running,
+	 * its clocks on, the panel asleep.
+	 */
+	video_on(m);
 	/* Before the first userspace commit the CRTC state is off but the panel is on. */
 	panel_power(m, false);
 }
