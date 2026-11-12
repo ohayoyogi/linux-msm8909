@@ -68,6 +68,9 @@ struct smd_channel_info_word_pair;
 
 static const struct rpmsg_endpoint_ops qcom_smd_endpoint_ops;
 
+/* The edge of the RPM: "qcom,smd-edge" 15 */
+#define SMD_RPM_EDGE_ID	15
+
 #define SMD_ALLOC_TBL_COUNT	2
 #define SMD_ALLOC_TBL_SIZE	64
 
@@ -1418,8 +1421,15 @@ static int qcom_smd_parse_edge(struct device *dev,
 		goto put_node;
 	}
 
+	/*
+	 * The RPM is talked to in the noirq phases of system sleep (power
+	 * domains and clocks are switched there), so keep its interrupt, as
+	 * GLINK does; otherwise every request waits for its ack to time out.
+	 */
 	ret = devm_request_irq(dev, irq,
-			       qcom_smd_edge_intr, IRQF_TRIGGER_RISING,
+			       qcom_smd_edge_intr,
+			       IRQF_TRIGGER_RISING |
+			       (edge->edge_id == SMD_RPM_EDGE_ID ? IRQF_NO_SUSPEND : 0),
 			       node->name, edge);
 	if (ret) {
 		dev_err(dev, "failed to request smd irq\n");
