@@ -977,6 +977,8 @@
 				qcom,remote-pid = <1>;
 
 				label = "hexagon";
+				/* Incoming calls and SMS, and the modem's EFS requests */
+				wakeup-source;
 
 				/* The modem firmware also provides the QDSP6 audio services */
 				apr: apr {
