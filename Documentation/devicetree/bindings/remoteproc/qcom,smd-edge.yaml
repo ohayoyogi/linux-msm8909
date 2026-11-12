@@ -89,6 +89,12 @@ properties:
     description:
       Qualcomm WCNSS for Bluetooth, WiFi and FM radio.
 
+  wakeup-source:
+    description:
+      The edge interrupt wakes the system from sleep, so that the remote
+      processor (a modem with an incoming call, for one) gets its messages
+      handled.
+
 required:
   - interrupts
   - qcom,smd-edge

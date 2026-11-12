@@ -12,6 +12,8 @@
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeirq.h>
+#include <linux/pm_wakeup.h>
 #include <linux/regmap.h>
 #include <linux/sched.h>
 #include <linux/sizes.h>
@@ -1438,6 +1440,18 @@ static int qcom_smd_parse_edge(struct device *dev,
 
 	edge->irq = irq;
 
+	/*
+	 * A remote that talks to us while we sleep (a modem with an incoming
+	 * call, or waiting on its file system) must be able to wake us up.
+	 * Userspace can turn this off through power/wakeup.
+	 */
+	if (of_property_read_bool(node, "wakeup-source")) {
+		device_init_wakeup(dev, true);
+		ret = dev_pm_set_wake_irq(dev, irq);
+		if (ret)
+			dev_warn(dev, "failed to set wake irq: %d\n", ret);
+	}
+
 	return 0;
 
 put_node:
@@ -1532,6 +1546,8 @@ unregister_dev:
 	if (!IS_ERR_OR_NULL(edge->mbox_chan))
 		mbox_free_channel(edge->mbox_chan);
 
+	dev_pm_clear_wake_irq(&edge->dev);
+	device_init_wakeup(&edge->dev, false);
 	device_unregister(&edge->dev);
 	return ERR_PTR(ret);
 }
@@ -1561,6 +1577,8 @@ void qcom_smd_unregister_edge(struct qcom_smd_edge *edge)
 		dev_warn(&edge->dev, "can't remove smd device: %d\n", ret);
 
 	mbox_free_channel(edge->mbox_chan);
+	dev_pm_clear_wake_irq(&edge->dev);
+	device_init_wakeup(&edge->dev, false);
 	device_unregister(&edge->dev);
 }
 EXPORT_SYMBOL(qcom_smd_unregister_edge);
