@@ -29,6 +29,7 @@
 #define SPM_CTL_INDEX		0x7f
 #define SPM_CTL_INDEX_SHIFT	4
 #define SPM_CTL_EN		BIT(0)
+#define SPM_V3_CTL_PC_MODE	BIT(16)
 
 /* These registers might be specific to SPM 1.1 */
 #define SPM_VCTL_VLVL			GENMASK(7, 0)
@@ -47,6 +48,8 @@ enum spm_reg {
 	SPM_REG_PMIC_DLY,
 	SPM_REG_PMIC_DATA_0,
 	SPM_REG_PMIC_DATA_1,
+	SPM_REG_PMIC_DATA_4,
+	SPM_REG_PMIC_DATA_5,
 	SPM_REG_VCTL,
 	SPM_REG_SEQ_ENTRY,
 	SPM_REG_STS0,
@@ -58,12 +61,13 @@ enum spm_reg {
 	SPM_REG_NR,
 };
 
-#define MAX_PMIC_DATA		2
+#define MAX_PMIC_DATA		4	/* PMIC_DATA_0, _1, _4, _5 */
 #define MAX_SEQ_DATA		64
 
 struct spm_reg_data {
 	const u16 *reg_offset;
 	u32 spm_cfg;
+	u32 spm_ctl;
 	u32 spm_dly;
 	u32 pmic_dly;
 	u32 pmic_data[MAX_PMIC_DATA];
@@ -71,6 +75,8 @@ struct spm_reg_data {
 	u32 avs_limit;
 	u8 seq[MAX_SEQ_DATA];
 	u8 start_index[PM_SLEEP_MODE_NR];
+	/* The secure world sets SPM_CTL_EN itself; only pick the sequence */
+	bool tz_sets_enable;
 
 	smp_call_func_t set_vdd;
 	/* for now we support only a single range */
@@ -129,10 +135,46 @@ static const struct spm_reg_data spm_reg_8909_cpu = {
 	.spm_cfg = 0x1,
 	.spm_dly = 0x3C102800,
 	.seq = { 0x60, 0x03, 0x60, 0x0B, 0x0F, 0x20, 0x10, 0x80, 0x30, 0x90,
-		0x5B, 0x60, 0x03, 0x60, 0x76, 0x76, 0x0B, 0x94, 0x5B, 0x80,
-		0x10, 0x26, 0x30, 0x0F },
+		0x5B, 0x60, 0x03, 0x60, 0x3B, 0x76, 0x76, 0x0B, 0x94, 0x5B,
+		0x80, 0x10, 0x26, 0x30, 0x0F },
 	.start_index[PM_SLEEP_MODE_STBY] = 0,
 	.start_index[PM_SLEEP_MODE_SPC] = 5,
+};
+
+static const u16 spm_reg_offset_v3_0_l2[SPM_REG_NR] = {
+	[SPM_REG_CFG]		= 0x08,
+	[SPM_REG_SPM_CTL]	= 0x30,
+	[SPM_REG_DLY]		= 0x34,
+	[SPM_REG_PMIC_DATA_0]	= 0x40,
+	[SPM_REG_PMIC_DATA_1]	= 0x44,
+	[SPM_REG_PMIC_DATA_4]	= 0x50,
+	[SPM_REG_PMIC_DATA_5]	= 0x54,
+	[SPM_REG_SEQ_ENTRY]	= 0x400,
+};
+
+/*
+ * L2 SPM data for 8909. The sequences are retention (at 0), GDHS (at 4) and
+ * power collapse with the RPM handshake (at 26). The secure world sets the
+ * enable bit when it collapses the L2 (the stock kernel's
+ * "lpm-wa-skip-l2-spm"), so only the start address is programmed here.
+ */
+static const struct spm_reg_data spm_reg_8909_l2 = {
+	.reg_offset = spm_reg_offset_v3_0_l2,
+	.spm_cfg = 0x14,
+	.spm_ctl = 0x0e,
+	.spm_dly = 0x3C102800,
+	.pmic_data = { 0x05030080, 0x00030000, 0x00010080, 0x00010000 },
+	.seq = { 0x00, 0x03, 0x00, 0x0f,
+		0x00, 0x20, 0x32, 0x6b, 0xc0, 0xe0, 0xd0, 0x42, 0x03, 0x50,
+		0x4e, 0x02, 0x02, 0xd0, 0xe0, 0xc0, 0x22, 0x6b, 0x02, 0x32,
+		0x50, 0x0f,
+		0x00, 0x32, 0xb0, 0x10, 0xe0, 0xd0, 0x6b, 0xc0, 0x42, 0xf0,
+		0x51, 0x11, 0x07, 0x01, 0x41, 0xb0, 0x50, 0x4e, 0x02, 0x02,
+		0xc0, 0xd0, 0x12, 0xe0, 0x6b, 0x02, 0x32, 0x50, 0xf0, 0x0f },
+	.start_index[PM_SLEEP_MODE_STBY] = 0,
+	.start_index[PM_SLEEP_MODE_RET] = 0,
+	.start_index[PM_SLEEP_MODE_PC] = 26,
+	.tz_sets_enable = true,
 };
 
 /* SPM register data for 8916 */
@@ -298,9 +340,22 @@ void spm_set_low_power_mode(struct spm_driver_data *drv,
 	ctl_val = spm_register_read(drv, SPM_REG_SPM_CTL);
 	ctl_val &= ~(SPM_CTL_INDEX << SPM_CTL_INDEX_SHIFT);
 	ctl_val |= start_index << SPM_CTL_INDEX_SHIFT;
+
+	if (drv->reg_data->tz_sets_enable) {
+		/* SAW2 v3 runs the L2 sequences in power-collapse mode */
+		ctl_val &= ~SPM_V3_CTL_PC_MODE;
+		if (mode == PM_SLEEP_MODE_PC)
+			ctl_val |= SPM_V3_CTL_PC_MODE;
+		/* The secure world may flip SPM_CTL_EN; don't spin on it */
+		spm_register_write(drv, SPM_REG_SPM_CTL, ctl_val);
+		wmb();
+		return;
+	}
+
 	ctl_val |= SPM_CTL_EN;
 	spm_register_write_sync(drv, SPM_REG_SPM_CTL, ctl_val);
 }
+EXPORT_SYMBOL_GPL(spm_set_low_power_mode);
 
 static int spm_set_voltage_sel(struct regulator_dev *rdev, unsigned int selector)
 {
@@ -483,6 +538,8 @@ static const struct of_device_id spm_match_table[] = {
 	  .data = &spm_reg_8226_cpu },
 	{ .compatible = "qcom,msm8909-saw2-v3.0-cpu",
 	  .data = &spm_reg_8909_cpu },
+	{ .compatible = "qcom,msm8909-saw2-v3.0-l2",
+	  .data = &spm_reg_8909_l2 },
 	{ .compatible = "qcom,msm8916-saw2-v3.0-cpu",
 	  .data = &spm_reg_8916_cpu },
 	{ .compatible = "qcom,msm8939-saw2-v3.0-cpu",
@@ -547,6 +604,12 @@ static int spm_dev_probe(struct platform_device *pdev)
 				drv->reg_data->pmic_data[0]);
 	spm_register_write(drv, SPM_REG_PMIC_DATA_1,
 				drv->reg_data->pmic_data[1]);
+	spm_register_write(drv, SPM_REG_PMIC_DATA_4,
+				drv->reg_data->pmic_data[2]);
+	spm_register_write(drv, SPM_REG_PMIC_DATA_5,
+				drv->reg_data->pmic_data[3]);
+	if (drv->reg_data->spm_ctl)
+		spm_register_write(drv, SPM_REG_SPM_CTL, drv->reg_data->spm_ctl);
 
 	/* Set up Standby as the default low power mode */
 	if (drv->reg_data->reg_offset[SPM_REG_SPM_CTL])
