@@ -50,10 +50,20 @@ struct pm8916_bms_vm_battery {
 	struct regmap *regmap;
 	unsigned int reg;
 	unsigned int last_ocv;
+	unsigned int last_ocv_raw;
 	time64_t last_ocv_time;
 	unsigned int vbat_now;
 	unsigned int fake_ocv;
 };
+
+/*
+ * The OCV register and the FIFO hold the same kind of raw VADC sample: the
+ * downstream qpnp-vm-bms driver converts both with one function.
+ */
+static unsigned int pm8916_bms_vm_raw_to_uv(unsigned int raw)
+{
+	return raw * 300 - 100000;
+}
 
 static int pm8916_bms_vm_battery_get_property(struct power_supply *psy,
 					      enum power_supply_property psp,
@@ -147,7 +157,7 @@ static irqreturn_t pm8916_bms_vm_fifo_update_done_irq(int irq, void *data)
 		return IRQ_HANDLED;
 
 	for (i = 0; i < PM8916_BMS_VM_FIFO_COUNT; i++) {
-		tmp = vbat_data[i] * 300 - 100000;
+		tmp = pm8916_bms_vm_raw_to_uv(vbat_data[i]);
 
 		loc_delta = tmp - bat->vbat_now;
 		delta += loc_delta;
@@ -257,7 +267,8 @@ static int pm8916_bms_vm_battery_probe(struct platform_device *pdev)
 		goto comm_error;
 
 	bat->last_ocv_time = ktime_get_seconds();
-	bat->last_ocv = tmp * 300;
+	bat->last_ocv_raw = tmp;
+	bat->last_ocv = pm8916_bms_vm_raw_to_uv(tmp);
 	bat->vbat_now = bat->last_ocv;
 	bat->fake_ocv = bat->last_ocv;
 
@@ -325,9 +336,18 @@ static int pm8916_bms_vm_battery_resume(struct platform_device *pdev)
 	ret = regmap_bulk_read(bat->regmap,
 			       bat->reg + PM8916_BMS_VM_S3_S7_OCV_DATA0, &tmp, 2);
 
-	bat->last_ocv_time = ktime_get_seconds();
-	bat->last_ocv = tmp * 300;
-	bat->fake_ocv = bat->last_ocv;
+	/*
+	 * The register keeps its last value when this sleep was too short to
+	 * measure a new OCV. Take it only when it changed, as downstream does:
+	 * restoring an old OCV (such as the one at boot, on a full charge)
+	 * after every wakeup would undo the discharge followed since.
+	 */
+	if (!ret && tmp != bat->last_ocv_raw) {
+		bat->last_ocv_time = ktime_get_seconds();
+		bat->last_ocv_raw = tmp;
+		bat->last_ocv = pm8916_bms_vm_raw_to_uv(tmp);
+		bat->fake_ocv = bat->last_ocv;
+	}
 
 	ret = regmap_write(bat->regmap,
 			   bat->reg + PM8916_SEC_ACCESS, PM8916_SEC_MAGIC);
