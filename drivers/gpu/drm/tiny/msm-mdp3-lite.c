@@ -215,6 +215,16 @@ static u32 dma_cfg(struct mdp3_lite *m, struct drm_framebuffer *fb)
 	return cfg | (fb->format->format == DRM_FORMAT_XRGB8888 ? 2 << 25 : 0);
 }
 
+/* Write the CPU cache back before the MDP reads the buffer (see gem_create). */
+static void sync_fb(struct drm_device *drm, struct drm_framebuffer *fb)
+{
+	struct drm_gem_dma_object *obj = drm_fb_dma_get_gem_obj(fb, 0);
+
+	if (obj && obj->map_noncoherent)
+		dma_sync_single_for_device(drm_dev_dma_dev(drm), obj->dma_addr,
+					   obj->base.size, DMA_TO_DEVICE);
+}
+
 static void update(struct drm_plane *plane, struct drm_atomic_commit *state)
 {
 	struct mdp3_lite *m = to_mdp3(plane->dev);
@@ -224,6 +234,8 @@ static void update(struct drm_plane *plane, struct drm_atomic_commit *state)
 	struct drm_pending_vblank_event *event;
 	unsigned long flags;
 
+	if (fb)
+		sync_fb(plane->dev, fb);
 	if (fb && m->gated) {
 		drm_framebuffer_get(fb);
 		spin_lock_irqsave(&m->lock, flags);
@@ -455,10 +467,25 @@ static const struct drm_mode_config_funcs mode_funcs = {
 	.fb_create = drm_gem_fb_create, .atomic_check = drm_atomic_helper_check,
 	.atomic_commit = drm_atomic_helper_commit,
 };
+/*
+ * Dumb buffers get a cached CPU mapping. A pixman compositor (phoc) blends into
+ * the buffer in place, and every read of a write-combined buffer goes to DRAM:
+ * a key press cost phoc about 25 ms per frame. update() cleans the cache instead.
+ */
+static struct drm_gem_object *mdp3_gem_create_object(struct drm_device *drm, size_t size)
+{
+	struct drm_gem_dma_object *obj = kzalloc_obj(*obj);
+
+	if (!obj)
+		return ERR_PTR(-ENOMEM);
+	obj->map_noncoherent = true;
+	return &obj->base;
+}
 DEFINE_DRM_GEM_DMA_FOPS(mdp3_fops);
 static const struct drm_driver mdp3_driver = {
 	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
 	.fops = &mdp3_fops, DRM_GEM_DMA_DRIVER_OPS,
+	.gem_create_object = mdp3_gem_create_object,
 	.name = "msm-mdp3-lite", .desc = "MSM8909 splash handover", .major = 1,
 };
 static void stop_irq(void *data)
