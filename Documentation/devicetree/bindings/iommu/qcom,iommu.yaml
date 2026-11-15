@@ -21,6 +21,7 @@ properties:
       - items:
           - enum:
               - qcom,msm8916-iommu
+              - qcom,msm8909-iommu
               - qcom,msm8917-iommu
               - qcom,msm8937-iommu
               - qcom,msm8953-iommu
