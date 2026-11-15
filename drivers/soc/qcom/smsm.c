@@ -12,6 +12,7 @@
 #include <linux/platform_device.h>
 #include <linux/spinlock.h>
 #include <linux/regmap.h>
+#include <linux/remoteproc/qcom_rproc.h>
 #include <linux/soc/qcom/smem.h>
 #include <linux/soc/qcom/smem_state.h>
 
@@ -110,6 +111,7 @@ struct smsm_entry {
 	struct qcom_smsm *smsm;
 
 	struct irq_domain *domain;
+	int irq;
 	DECLARE_BITMAP(irq_enabled, 32);
 	DECLARE_BITMAP(irq_rising, 32);
 	DECLARE_BITMAP(irq_falling, 32);
@@ -117,6 +119,9 @@ struct smsm_entry {
 
 	u32 *remote_state;
 	u32 *subscription;
+
+	struct notifier_block ssr_nb;
+	void *ssr_cookie;
 };
 
 /**
@@ -239,6 +244,32 @@ static irqreturn_t smsm_intr(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+/*
+ * Remotes that restart on their own (remoteproc SSR names, by entry). A
+ * stopped remote leaves its last state bits behind, and once restarted it
+ * may set them again without a change we could see: clear them when it is
+ * down, as the downstream SMD driver does, and cascade the falling edges.
+ */
+static const char *const smsm_ssr_names[] = {
+	[1] = "mpss",
+};
+
+static int smsm_ssr_notify(struct notifier_block *nb, unsigned long action,
+			   void *data)
+{
+	struct smsm_entry *entry = container_of(nb, struct smsm_entry, ssr_nb);
+
+	if (action != QCOM_SSR_AFTER_SHUTDOWN)
+		return NOTIFY_DONE;
+
+	disable_irq(entry->irq);
+	writel(0, entry->remote_state);
+	smsm_intr(entry->irq, entry);
+	enable_irq(entry->irq);
+
+	return NOTIFY_OK;
+}
+
 /**
  * smsm_mask_irq() - un-subscribe from cascades of IRQs of a certain staus bit
  * @irqd:	IRQ handle to be masked
@@ -333,8 +364,17 @@ static int smsm_get_irqchip_state(struct irq_data *irqd,
 	return 0;
 }
 
+/* A bit can wake the system only through the remote's interrupt to us. */
+static int smsm_set_irq_wake(struct irq_data *irqd, unsigned int on)
+{
+	struct smsm_entry *entry = irq_data_get_irq_chip_data(irqd);
+
+	return irq_set_irq_wake(entry->irq, on);
+}
+
 static struct irq_chip smsm_irq_chip = {
 	.name           = "smsm",
+	.irq_set_wake	= smsm_set_irq_wake,
 	.irq_mask       = smsm_mask_irq,
 	.irq_unmask     = smsm_unmask_irq,
 	.irq_set_type	= smsm_set_irq_type,
@@ -438,6 +478,7 @@ static int smsm_inbound_entry(struct qcom_smsm *smsm,
 			      struct smsm_entry *entry,
 			      struct device_node *node)
 {
+	unsigned int id;
 	int ret;
 	int irq;
 
@@ -454,6 +495,19 @@ static int smsm_inbound_entry(struct qcom_smsm *smsm,
 	if (ret) {
 		dev_err(smsm->dev, "failed to request interrupt\n");
 		return ret;
+	}
+	entry->irq = irq;
+
+	id = entry - smsm->entries;
+	if (id < ARRAY_SIZE(smsm_ssr_names) && smsm_ssr_names[id]) {
+		entry->ssr_nb.notifier_call = smsm_ssr_notify;
+		entry->ssr_cookie = qcom_register_ssr_notifier(smsm_ssr_names[id],
+							       &entry->ssr_nb);
+		if (IS_ERR(entry->ssr_cookie)) {
+			dev_warn(smsm->dev, "no restart notification for %s: %pe\n",
+				 smsm_ssr_names[id], entry->ssr_cookie);
+			entry->ssr_cookie = NULL;
+		}
 	}
 
 	entry->domain = irq_domain_create_linear(of_fwnode_handle(node), 32, &smsm_irq_ops, entry);
@@ -646,9 +700,13 @@ static int qcom_smsm_probe(struct platform_device *pdev)
 
 unwind_interfaces:
 	of_node_put(node);
-	for (id = 0; id < smsm->num_entries; id++)
+	for (id = 0; id < smsm->num_entries; id++) {
+		if (smsm->entries[id].ssr_cookie)
+			qcom_unregister_ssr_notifier(smsm->entries[id].ssr_cookie,
+						     &smsm->entries[id].ssr_nb);
 		if (smsm->entries[id].domain)
 			irq_domain_remove(smsm->entries[id].domain);
+	}
 
 	qcom_smem_state_unregister(smsm->state);
 out_put:
@@ -664,9 +722,13 @@ static void qcom_smsm_remove(struct platform_device *pdev)
 	struct qcom_smsm *smsm = platform_get_drvdata(pdev);
 	unsigned id;
 
-	for (id = 0; id < smsm->num_entries; id++)
+	for (id = 0; id < smsm->num_entries; id++) {
+		if (smsm->entries[id].ssr_cookie)
+			qcom_unregister_ssr_notifier(smsm->entries[id].ssr_cookie,
+						     &smsm->entries[id].ssr_nb);
 		if (smsm->entries[id].domain)
 			irq_domain_remove(smsm->entries[id].domain);
+	}
 
 	for (id = 0; id < smsm->num_hosts; id++)
 		mbox_free_channel(smsm->hosts[id].mbox_chan);
