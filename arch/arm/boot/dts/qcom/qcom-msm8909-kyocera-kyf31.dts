@@ -416,6 +416,25 @@
 	};
 };
 
+/*
+ * The 1seg (ISDB-T) tuner, an FCI FC8180. Its LDO is enabled by GPIO 56 (35 ms
+ * before the first access) and its interrupt (INTB, low when TS data is ready)
+ * comes on GPIO 90. No kernel driver supports it: userspace (kyf31-isdbt) binds
+ * spidev to it and drives both GPIOs through the GPIO character device. The
+ * stock userspace runs the bus in SPI mode 0, 8 bits per word, at 12.5 MHz.
+ */
+&blsp_spi6 {
+	status = "okay";
+
+	tuner@0 {
+		compatible = "fci,fc8180";
+		reg = <0>;
+		spi-max-frequency = <12500000>;
+		pinctrl-0 = <&dtv_default>;
+		pinctrl-names = "default";
+	};
+};
+
 &camss {
 	vdda-supply = <&pm8916_l2>;
 	status = "okay";
@@ -590,6 +609,23 @@
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
+	};
+
+	dtv_default: dtv-default-state {
+		ldo-en-pins {
+			pins = "gpio56";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+			output-low;
+		};
+
+		int-pins {
+			pins = "gpio90";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
 	};
 
 	lid_default: lid-default-state {
