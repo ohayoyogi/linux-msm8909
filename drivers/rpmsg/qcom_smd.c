@@ -1572,13 +1572,18 @@ void qcom_smd_unregister_edge(struct qcom_smd_edge *edge)
 	cancel_work_sync(&edge->scan_work);
 	cancel_work_sync(&edge->state_work);
 
+	/*
+	 * The wakeup source is a child device of the edge; drop it before
+	 * removing the children, or it would be unregistered twice.
+	 */
+	dev_pm_clear_wake_irq(&edge->dev);
+	device_init_wakeup(&edge->dev, false);
+
 	ret = device_for_each_child(&edge->dev, NULL, qcom_smd_remove_device);
 	if (ret)
 		dev_warn(&edge->dev, "can't remove smd device: %d\n", ret);
 
 	mbox_free_channel(edge->mbox_chan);
-	dev_pm_clear_wake_irq(&edge->dev);
-	device_init_wakeup(&edge->dev, false);
 	device_unregister(&edge->dev);
 }
 EXPORT_SYMBOL(qcom_smd_unregister_edge);
