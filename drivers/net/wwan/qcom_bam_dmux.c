@@ -15,6 +15,8 @@
 #include <linux/netdevice.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/pm_wakeup.h>
+#include <linux/remoteproc/qcom_rproc.h>
 #include <linux/soc/qcom/smem_state.h>
 #include <linux/spinlock.h>
 #include <linux/wait.h>
@@ -85,6 +87,11 @@ struct bam_dmux {
 	DECLARE_BITMAP(remote_channels, BAM_DMUX_NUM_CH);
 	struct work_struct register_netdev_work;
 	struct net_device *netdevs[BAM_DMUX_NUM_CH];
+
+	/* Held while the remote side has the BAM powered up */
+	struct wakeup_source *ws;
+	struct notifier_block ssr_nb;
+	void *ssr_cookie;
 };
 
 struct bam_dmux_netdev {
@@ -653,12 +660,36 @@ static void bam_dmux_free_skbs(struct bam_dmux_skb_dma skbs[],
 	}
 }
 
+/*
+ * Terminating the TX channel does not run the callbacks of the transfers still
+ * queued on it: complete them here, or each would keep its runtime PM reference
+ * (and with it our power vote) forever. Deferred buffers were never submitted;
+ * the TX wakeup work still owns those.
+ */
+static void bam_dmux_tx_drop_queued(struct bam_dmux *dmux)
+{
+	unsigned long deferred = atomic_long_read(&dmux->tx_deferred_skb);
+	int i;
+
+	for (i = 0; i < BAM_DMUX_NUM_SKB; i++) {
+		struct bam_dmux_skb_dma *skb_dma = &dmux->tx_skbs[i];
+		struct sk_buff *skb = skb_dma->skb;
+
+		if (!skb || !skb_dma->addr || (deferred & BIT(i)))
+			continue;
+
+		bam_dmux_tx_done(skb_dma);
+		dev_kfree_skb_any(skb);
+	}
+}
+
 static void bam_dmux_power_off(struct bam_dmux *dmux)
 {
 	if (dmux->tx) {
 		dmaengine_terminate_sync(dmux->tx);
 		dma_release_channel(dmux->tx);
 		dmux->tx = NULL;
+		bam_dmux_tx_drop_queued(dmux);
 	}
 
 	if (dmux->rx) {
@@ -668,6 +699,7 @@ static void bam_dmux_power_off(struct bam_dmux *dmux)
 	}
 
 	bam_dmux_free_skbs(dmux->rx_skbs, DMA_FROM_DEVICE);
+	__pm_relax(dmux->ws);
 }
 
 static irqreturn_t bam_dmux_pc_irq(int irq, void *data)
@@ -675,9 +707,23 @@ static irqreturn_t bam_dmux_pc_irq(int irq, void *data)
 	struct bam_dmux *dmux = data;
 	bool new_state = !dmux->pc_state;
 
+	/*
+	 * Follow the line rather than toggling: on a modem restart we power down
+	 * on our own, and smsm then reports the cleared bit as a falling edge.
+	 */
+	if (!irq_get_irqchip_state(irq, IRQCHIP_STATE_LINE_LEVEL, &new_state) &&
+	    new_state == dmux->pc_state)
+		return IRQ_HANDLED;
+
 	dev_dbg(dmux->dev, "pc: %u\n", new_state);
 
 	if (new_state) {
+		/*
+		 * The remote side powered the BAM up and will send data: stay
+		 * awake to take it, or it times out waiting for us (and asserts
+		 * with "A2 DL PER deadlock timer expired").
+		 */
+		__pm_stay_awake(dmux->ws);
 		if (bam_dmux_power_on(dmux))
 			bam_dmux_pc_ack(dmux);
 		else
@@ -762,6 +808,44 @@ static int __maybe_unused bam_dmux_runtime_resume(struct device *dev)
 	return 0;
 }
 
+/*
+ * The modem is going down with the BAM powered up: no pc interrupt will say so.
+ * Power down before it is stopped: the BAM's registers go with the modem, and
+ * touching them afterwards hangs the bus. Once it is back, it requests power
+ * (smsm clears the state bits a stopped remote leaves behind) and opens its
+ * channels again.
+ */
+static int bam_dmux_ssr_notify(struct notifier_block *nb, unsigned long action,
+			       void *data)
+{
+	struct bam_dmux *dmux = container_of(nb, struct bam_dmux, ssr_nb);
+	int i;
+
+	switch (action) {
+	case QCOM_SSR_BEFORE_SHUTDOWN:
+		disable_irq(dmux->pc_irq);
+		if (dmux->pc_state) {
+			dev_info(dmux->dev, "remote stopping, powering down\n");
+			bam_dmux_power_off(dmux);
+			dmux->pc_state = false;
+			wake_up_all(&dmux->pc_wait);
+		}
+		for (i = 0; i < BAM_DMUX_NUM_CH; ++i)
+			if (__test_and_clear_bit(i, dmux->remote_channels) &&
+			    dmux->netdevs[i])
+				netif_device_detach(dmux->netdevs[i]);
+		complete_all(&dmux->pc_ack_completion);
+		enable_irq(dmux->pc_irq);
+		return NOTIFY_OK;
+	case QCOM_SSR_AFTER_POWERUP:
+		/* A vote made while it was down is never acked. */
+		complete_all(&dmux->pc_ack_completion);
+		return NOTIFY_OK;
+	default:
+		return NOTIFY_DONE;
+	}
+}
+
 static int bam_dmux_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -809,6 +893,9 @@ static int bam_dmux_probe(struct platform_device *pdev)
 		dmux->tx_skbs[i].dmux = dmux;
 	}
 
+	/* Not a child of dev: unregister it at any point in remove */
+	dmux->ws = wakeup_source_register(NULL, dev_name(dev));
+
 	/* Runtime PM manages our own power vote.
 	 * Note that the RX path may be active even if we are runtime suspended,
 	 * since it is controlled by the remote side.
@@ -827,6 +914,17 @@ static int bam_dmux_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_disable_pm;
 
+	/* A request to power up while we sleep must wake us (see bam_dmux_pc_irq) */
+	if (enable_irq_wake(dmux->pc_irq))
+		dev_warn(dev, "pc interrupt cannot wake the system\n");
+
+	dmux->ssr_nb.notifier_call = bam_dmux_ssr_notify;
+	dmux->ssr_cookie = qcom_register_ssr_notifier("mpss", &dmux->ssr_nb);
+	if (IS_ERR(dmux->ssr_cookie)) {
+		dev_warn(dev, "no modem restart notification: %pe\n", dmux->ssr_cookie);
+		dmux->ssr_cookie = NULL;
+	}
+
 	ret = irq_get_irqchip_state(dmux->pc_irq, IRQCHIP_STATE_LINE_LEVEL,
 				    &dmux->pc_state);
 	if (ret)
@@ -834,6 +932,7 @@ static int bam_dmux_probe(struct platform_device *pdev)
 
 	/* Check if remote finished initialization before us */
 	if (dmux->pc_state) {
+		__pm_stay_awake(dmux->ws);
 		if (bam_dmux_power_on(dmux))
 			bam_dmux_pc_ack(dmux);
 		else
@@ -843,8 +942,11 @@ static int bam_dmux_probe(struct platform_device *pdev)
 	return 0;
 
 err_disable_pm:
+	if (dmux->ssr_cookie)
+		qcom_unregister_ssr_notifier(dmux->ssr_cookie, &dmux->ssr_nb);
 	pm_runtime_disable(dev);
 	pm_runtime_dont_use_autosuspend(dev);
+	wakeup_source_unregister(dmux->ws);
 	return ret;
 }
 
@@ -876,9 +978,13 @@ static void bam_dmux_remove(struct platform_device *pdev)
 		dev_err(dev, "Timed out waiting for remote side to suspend\n");
 
 	/* Make sure everything is cleaned up before we return */
+	if (dmux->ssr_cookie)
+		qcom_unregister_ssr_notifier(dmux->ssr_cookie, &dmux->ssr_nb);
+	disable_irq_wake(dmux->pc_irq);
 	disable_irq(dmux->pc_irq);
 	bam_dmux_power_off(dmux);
 	bam_dmux_free_skbs(dmux->tx_skbs, DMA_TO_DEVICE);
+	wakeup_source_unregister(dmux->ws);
 }
 
 static const struct dev_pm_ops bam_dmux_pm_ops = {
