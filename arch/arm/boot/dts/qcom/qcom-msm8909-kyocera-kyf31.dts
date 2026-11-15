@@ -573,6 +573,15 @@
 	};
 };
 
+&venus {
+	firmware-name = "venus.mbn";
+	status = "okay";
+};
+
+&venus_mem {
+	status = "okay";
+};
+
 &wcnss {
 	status = "okay";
 };
