@@ -495,6 +495,24 @@ void venus_helper_get_ts_metadata(struct venus_inst *inst, u64 timestamp_us,
 }
 EXPORT_SYMBOL_GPL(venus_helper_get_ts_metadata);
 
+/*
+ * Some decoder firmware (MSM8909) reads the bitstream buffer past filled_len and takes what
+ * an earlier, longer packet left there for more slice data. Clear what earlier payloads
+ * wrote beyond this one.
+ */
+static void zero_input_tail(struct venus_buffer *buf, u32 end)
+{
+	u8 *va = vb2_plane_vaddr(&buf->vb.vb2_buf, 0);
+
+	if (!va || end > buf->size)
+		return;
+
+	if (buf->dirty_end > end)
+		memset(va + end, 0, min(buf->dirty_end, buf->size) - end);
+
+	buf->dirty_end = end;
+}
+
 static int
 session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 {
@@ -522,6 +540,10 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 		if (inst->session_type == VIDC_SESSION_TYPE_DEC)
 			put_ts_metadata(inst, vbuf);
 
+		if (inst->session_type == VIDC_SESSION_TYPE_DEC &&
+		    inst->core->res->dec_zero_input_tail)
+			zero_input_tail(buf, fdata.offset + fdata.filled_len);
+
 		venus_pm_load_scale(inst);
 	} else if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		if (inst->session_type == VIDC_SESSION_TYPE_ENC)
@@ -544,7 +566,7 @@ static bool is_dynamic_bufmode(struct venus_inst *inst)
 	 * v4 doesn't send BUFFER_ALLOC_MODE_SUPPORTED property and supports
 	 * dynamic buffer mode by default for HFI_BUFFER_OUTPUT/OUTPUT2.
 	 */
-	if (IS_V4(core) || IS_V6(core))
+	if (IS_V4(core) || IS_V6(core) || core->res->dyn_bufmode_only)
 		return true;
 
 	caps = venus_caps_by_codec(core, inst->hfi_codec, inst->session_type);
@@ -1449,6 +1471,8 @@ int venus_helper_vb2_buf_init(struct vb2_buffer *vb)
 
 	buf->size = vb2_plane_size(vb, 0);
 	buf->dma_addr = vb2_dma_contig_plane_dma_addr(vb, 0);
+	/* not known to be zeroed: clear all of it on first use */
+	buf->dirty_end = buf->size;
 
 	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
 		list_add_tail(&buf->reg_list, &inst->registeredbufs);

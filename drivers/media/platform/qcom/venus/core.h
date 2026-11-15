@@ -104,6 +104,10 @@ struct venus_resources {
 	u32 cp_nonpixel_start;
 	u32 cp_nonpixel_size;
 	const char *fwname;
+	/* Output buffers are always dynamic (the firmware dropped static mode) */
+	bool dyn_bufmode_only;
+	bool dec_zero_input_tail;
+	unsigned int dec_min_input_bufs;
 	const char *enc_nodename;
 	const char *dec_nodename;
 	const struct firmware_version *min_fw;
@@ -345,6 +349,7 @@ struct venus_buffer {
 	struct list_head reg_list;
 	u32 flags;
 	struct list_head ref_list;
+	u32 dirty_end;
 };
 
 struct clock_data {

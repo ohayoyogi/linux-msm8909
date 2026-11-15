@@ -745,7 +745,7 @@ static int vdec_set_work_route(struct venus_inst *inst)
 				 HFI_COLOR_FORMAT_UBWC_BASE))
 
 
-static int vdec_output_conf(struct venus_inst *inst)
+static int vdec_output_conf(struct venus_inst *inst, bool reconfig)
 {
 	struct venus_core *core = inst->core;
 	struct hfi_enable en = { .enable = 1 };
@@ -761,6 +761,13 @@ static int vdec_output_conf(struct venus_inst *inst)
 	if (ret)
 		return ret;
 
+	/*
+	 * The MSM8909 firmware takes these two only before the session is loaded and
+	 * fails the session if they come again after a sequence change.
+	 */
+	if (reconfig && core->res->dyn_bufmode_only)
+		goto skip_continue;
+
 	if (core->res->hfi_version == HFI_VERSION_1XX) {
 		ptype = HFI_PROPERTY_PARAM_VDEC_CONTINUE_DATA_TRANSFER;
 		ret = hfi_session_set_property(inst, ptype, &en);
@@ -768,6 +775,7 @@ static int vdec_output_conf(struct venus_inst *inst)
 			return ret;
 	}
 
+skip_continue:
 	/* Force searching UBWC formats for bigger then HD resolutions */
 	if (width > 1920 && height > ALIGN(1080, 32))
 		ubwc = true;
@@ -862,6 +870,9 @@ static int vdec_output_conf(struct venus_inst *inst)
 				return ret;
 		}
 	}
+
+	if (reconfig && core->res->dyn_bufmode_only)
+		return 0;
 
 	ret = venus_helper_set_dyn_bufmode(inst);
 	if (ret)
@@ -980,7 +991,8 @@ static int vdec_queue_setup(struct vb2_queue *q,
 						    inst->out_height);
 		sizes[0] = max(sizes[0], inst->input_buf_size);
 		inst->input_buf_size = sizes[0];
-		*num_buffers = max(*num_buffers, in_num);
+		*num_buffers = max3(*num_buffers, in_num,
+				    inst->core->res->dec_min_input_bufs);
 		inst->num_input_bufs = *num_buffers;
 		inst->num_output_bufs = out_num;
 		break;
@@ -1058,7 +1070,7 @@ static int vdec_start_capture(struct venus_inst *inst)
 		return 0;
 
 reconfigure:
-	ret = vdec_output_conf(inst);
+	ret = vdec_output_conf(inst, true);
 	if (ret)
 		return ret;
 
@@ -1154,7 +1166,7 @@ static int vdec_start_output(struct venus_inst *inst)
 	if (ret)
 		return ret;
 
-	ret = vdec_output_conf(inst);
+	ret = vdec_output_conf(inst, false);
 	if (ret)
 		return ret;
 

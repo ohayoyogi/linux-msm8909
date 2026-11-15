@@ -693,6 +693,49 @@ static const struct venus_resources msm8916_res = {
 	.enc_nodename = "video-encoder",
 };
 
+/* Stock MSM8909 vidc load-freq-tbl (the vcodec0 clock has 133/266/307 MHz) */
+static const struct freq_tbl msm8909_freq_table[] = {
+	{ 244800, 266670000 },	/* 720p @ 30 */
+	{ 108000, 133330000 },
+};
+
+/*
+ * MSM8909 (Venus 3.10, firmware VIDEO.VE.3.0): like MSM8916, up to 720p, plus a separate
+ * vcodec0 core (GDSC and branch clock) as on MSM8939. The firmware defaults to dynamic output
+ * buffers and calls static mode deprecated on 8x09, and it reads the bitstream buffer past
+ * the payload.
+ */
+static const struct venus_resources msm8909_res = {
+	.freq_tbl = msm8909_freq_table,
+	.freq_tbl_size = ARRAY_SIZE(msm8909_freq_table),
+	.reg_tbl = msm8916_reg_preset,
+	.reg_tbl_size = ARRAY_SIZE(msm8916_reg_preset),
+	.clks = { "core", "iface", "bus", },
+	.clks_num = 3,
+	.vcodec_clks = { "vcodec0_core" },
+	.vcodec_clks_num = 1,
+	.vcodec_pmdomains = (const char *[]) { "venus", "vcodec0" },
+	.vcodec_pmdomains_num = 2,
+	.max_load = 244800,
+	.hfi_version = HFI_VERSION_1XX,
+	.vmem_id = VIDC_RESOURCE_NONE,
+	.vmem_size = 0,
+	.vmem_addr = 0,
+	.dma_mask = 0xddc00000 - 1,
+	.fwname = "qcom/msm8909/venus.mbn",
+	.dyn_bufmode_only = true,
+	.dec_zero_input_tail = true,
+	/*
+	 * The firmware returns a bitstream buffer before the hardware has read all of it and
+	 * parses up to 12-14 frames ahead; a buffer refilled sooner corrupts that frame.
+	 */
+	.dec_min_input_bufs = 16,
+	.dec_codec_blacklist = HFI_VIDEO_CODEC_HEVC | HFI_VIDEO_CODEC_SPARK,
+	.enc_codec_blacklist = HFI_VIDEO_CODEC_HEVC,
+	.dec_nodename = "video-decoder",
+	.enc_nodename = "video-encoder",
+};
+
 static const struct freq_tbl msm8939_freq_table[] = {
 	{ 489600, 266670000 },	/* 1080p @ 60 */
 	{ 244800, 133330000 },	/* 1080p @ 30 */
@@ -1171,6 +1214,7 @@ static const struct venus_resources qcm2290_res = {
 };
 
 static const struct of_device_id venus_dt_match[] = {
+	{ .compatible = "qcom,msm8909-venus", .data = &msm8909_res, },
 	{ .compatible = "qcom,msm8916-venus", .data = &msm8916_res, },
 	{ .compatible = "qcom,msm8939-venus", .data = &msm8939_res, },
 	{ .compatible = "qcom,msm8996-venus", .data = &msm8996_res, },
