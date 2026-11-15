@@ -253,6 +253,14 @@
 			reg = <0x8dc00000 0x100000>;
 			no-map;
 		};
+
+		venus_mem: venus {
+			size = <0x500000>;
+			alignment = <0x100000>;
+			alloc-ranges = <0x86800000 0x8000000>;
+			no-map;
+			status = "disabled";
+		};
 	};
 
 	smd {
@@ -1157,6 +1165,46 @@
 				port@0 {
 					reg = <0>;
 				};
+			};
+		};
+
+		venus: video-codec@1d00000 {
+			compatible = "qcom,msm8909-venus";
+			reg = <0x01d00000 0xff000>;
+			interrupts = <GIC_SPI 44 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&gcc VENUS_GDSC>,
+					<&gcc VENUS_CORE0_GDSC>;
+			power-domain-names = "venus", "vcodec0";
+			clocks = <&gcc GCC_VENUS0_VCODEC0_CLK>,
+				 <&gcc GCC_VENUS0_AHB_CLK>,
+				 <&gcc GCC_VENUS0_AXI_CLK>,
+				 <&gcc GCC_VENUS0_CORE0_VCODEC0_CLK>;
+			clock-names = "core", "iface", "bus", "vcodec0_core";
+			iommus = <&apps_iommu 5>;
+			memory-region = <&venus_mem>;
+			status = "disabled";
+		};
+
+		/*
+		 * Only the context banks Linux uses are described: MDP and the VFE run
+		 * untranslated today, as left by the boot firmware.
+		 */
+		apps_iommu: iommu@1e20000 {
+			compatible = "qcom,msm8909-iommu", "qcom,msm-iommu-v1";
+			ranges = <0 0x01e20000 0x20000>;
+			clocks = <&gcc GCC_SMMU_CFG_CLK>,
+				 <&gcc GCC_APSS_TCU_CLK>;
+			clock-names = "iface", "bus";
+			qcom,iommu-secure-id = <17>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			#iommu-cells = <1>;
+
+			/* VENUS_NS */
+			iommu-ctx@5000 {
+				compatible = "qcom,msm-iommu-v1-sec";
+				reg = <0x5000 0x1000>;
+				interrupts = <GIC_SPI 106 IRQ_TYPE_LEVEL_HIGH>;
 			};
 		};
 
