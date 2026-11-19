@@ -394,6 +394,12 @@
 
 	charger: charger@1c {
 		compatible = "qcom,smb1357";
+		/* STAT, set up as an interrupt-only line as on stock */
+		interrupts-extended = <&tlmm 58 IRQ_TYPE_LEVEL_LOW>;
+		/* Stock "usb_therm_n": a comparator on the USB connector (about 95 C) */
+		usb-overheat-gpios = <&tlmm 36 GPIO_ACTIVE_LOW>;
+		pinctrl-0 = <&charger_default>;
+		pinctrl-names = "default";
 		power-supplies = <&usb>;
 		io-channels = <&pm8916_vadc 0x30>;
 		io-channel-names = "batt-therm";
@@ -634,6 +640,22 @@
 			function = "gpio";
 			drive-strength = <2>;
 			bias-pull-down;
+		};
+	};
+
+	charger_default: charger-default-state {
+		stat-pins {
+			pins = "gpio58";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		usb-therm-pins {
+			pins = "gpio36";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-up;
 		};
 	};
 
