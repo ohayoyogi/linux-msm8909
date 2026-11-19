@@ -21,6 +21,20 @@ properties:
   reg:
     maxItems: 1
 
+  interrupts:
+    maxItems: 1
+    description: STAT pin, configured by the driver as an active-low interrupt.
+
+  usb-overheat-gpios:
+    maxItems: 1
+    description:
+      Output of the USB connector temperature comparator. While it is asserted
+      the driver stops charging and suspends the USB input.
+
+  pinctrl-0: true
+
+  pinctrl-names: true
+
   power-supplies:
     maxItems: 1
     description: USB gadget supply reporting the negotiated current budget.
