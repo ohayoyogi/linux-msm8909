@@ -11,6 +11,7 @@
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
 #include <linux/spinlock.h>
+#include <linux/suspend.h>
 #include <linux/regmap.h>
 #include <linux/remoteproc/qcom_rproc.h>
 #include <linux/soc/qcom/smem.h>
@@ -93,7 +94,12 @@ struct qcom_smsm {
 	struct smsm_host *hosts;
 
 	struct mbox_client mbox_client;
+
+	struct notifier_block pm_nb;
 };
+
+/* Apps state bit the remote processors read as "the application processor is awake". */
+#define SMSM_PROC_AWAKE		BIT(12)
 
 /**
  * struct smsm_entry - per remote processor entry context
@@ -561,6 +567,26 @@ static int smsm_get_size_info(struct qcom_smsm *smsm)
 	return 0;
 }
 
+/*
+ * Like the vendor kernel, tell the remote processors when the application
+ * processor goes to sleep: clear SMSM_PROC_AWAKE before suspend, set it again
+ * after resume (and at boot).
+ */
+static int smsm_pm_notifier(struct notifier_block *nb, unsigned long event, void *unused)
+{
+	struct qcom_smsm *smsm = container_of(nb, struct qcom_smsm, pm_nb);
+
+	switch (event) {
+	case PM_SUSPEND_PREPARE:
+		smsm_update_bits(smsm, SMSM_PROC_AWAKE, 0);
+		break;
+	case PM_POST_SUSPEND:
+		smsm_update_bits(smsm, SMSM_PROC_AWAKE, SMSM_PROC_AWAKE);
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
 static int qcom_smsm_probe(struct platform_device *pdev)
 {
 	struct device_node *local_node;
@@ -696,6 +722,10 @@ static int qcom_smsm_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, smsm);
 	of_node_put(local_node);
 
+	smsm_update_bits(smsm, SMSM_PROC_AWAKE, SMSM_PROC_AWAKE);
+	smsm->pm_nb.notifier_call = smsm_pm_notifier;
+	register_pm_notifier(&smsm->pm_nb);
+
 	return 0;
 
 unwind_interfaces:
@@ -721,6 +751,8 @@ static void qcom_smsm_remove(struct platform_device *pdev)
 {
 	struct qcom_smsm *smsm = platform_get_drvdata(pdev);
 	unsigned id;
+
+	unregister_pm_notifier(&smsm->pm_nb);
 
 	for (id = 0; id < smsm->num_entries; id++) {
 		if (smsm->entries[id].ssr_cookie)
