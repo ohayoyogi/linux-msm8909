@@ -12,6 +12,7 @@
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/suspend.h>
 #include <linux/regulator/consumer.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
@@ -25,6 +26,7 @@
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_managed.h>
+#include <drm/drm_modeset_lock.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_plane_helper.h>
 #include <drm/drm_encoder.h>
@@ -79,6 +81,12 @@ struct mdp3_lite {
 	u32 base_cfg;
 	int irq;
 	struct drm_framebuffer *held_fb;
+	/*
+	 * System sleep: from PM_SUSPEND_PREPARE to PM_POST_SUSPEND the hardware stays
+	 * blanked; relight says whether the display is to be lit again afterwards.
+	 */
+	struct notifier_block pm_nb;
+	bool sleeping, relight;
 	u8 *cmd;
 	dma_addr_t cmd_dma;
 };
@@ -369,6 +377,12 @@ static void enable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
 	struct mdp3_lite *m = to_mdp3(crtc->dev);
 	const struct drm_vblank_crtc_config config = { .offdelay_ms = 0 };
 
+	if (m->sleeping) {
+		/* Lit after system sleep, by the PM notifier. */
+		m->relight = true;
+		drm_crtc_vblank_on_config(crtc, &config);
+		return;
+	}
 	video_on(m);
 	/* Software counting must stay active because SOF is never hardware-masked. */
 	drm_crtc_vblank_on_config(crtc, &config);
@@ -379,6 +393,8 @@ static void disable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
 {
 	struct mdp3_lite *m = to_mdp3(crtc->dev);
 
+	if (m->sleeping)
+		m->relight = false;
 	panel_power(m, false);
 	drm_crtc_vblank_off(crtc);
 	/* Only with the panel really asleep: an awake panel would show garbage. */
@@ -606,6 +622,55 @@ static int adopt(struct platform_device *pdev, struct mdp3_lite *m)
 		 addr, stride, readl(m->dma + DMA_CFG));
 	return drm_dev_register(&m->drm, 0);
 }
+/*
+ * The PM core skips this device (see probe()), so nothing stops a lit display for
+ * system sleep, and the video engine would keep reading memory while the CPU
+ * cluster and L2 power down. On the KYF31 that leaves suspend-to-idle hung for
+ * good (no CPU wakes again). Blank the hardware as the shell does before it asks
+ * for sleep, below the DRM state, and light it again afterwards unless userspace
+ * switched the display off meanwhile.
+ */
+static int mdp3_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	struct mdp3_lite *m = container_of(nb, struct mdp3_lite, pm_nb);
+
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+		if (!m->can_gate)
+			break;
+		drm_modeset_lock_all(&m->drm);
+		m->relight = !m->gated;
+		if (m->relight) {
+			panel_power(m, false);
+			if (m->asleep)
+				video_off(m);
+		}
+		/* Until PM_POST_SUSPEND, enable() only records that it is wanted. */
+		m->sleeping = true;
+		drm_modeset_unlock_all(&m->drm);
+		break;
+	case PM_POST_SUSPEND:
+		if (!m->sleeping)
+			break;
+		drm_modeset_lock_all(&m->drm);
+		m->sleeping = false;
+		if (m->relight) {
+			video_on(m);
+			panel_power(m, true);
+		}
+		drm_modeset_unlock_all(&m->drm);
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
+static void mdp3_pm_unregister(void *data)
+{
+	struct mdp3_lite *m = data;
+
+	unregister_pm_notifier(&m->pm_nb);
+}
+
 static int probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -664,7 +729,14 @@ static int probe(struct platform_device *pdev)
 	if (ret) {
 		dev_err(dev, "adoption failed (%d); keeping the splash, no DRM device\n", ret);
 		m->degraded = true;
+		return 0;
 	}
+	m->pm_nb.notifier_call = mdp3_pm_notify;
+	ret = register_pm_notifier(&m->pm_nb);
+	if (!ret)
+		ret = devm_add_action_or_reset(dev, mdp3_pm_unregister, m);
+	if (ret)
+		dev_warn(dev, "no PM notifier (%d): a lit display may hang system sleep\n", ret);
 	return 0;
 }
 static void remove_driver(struct platform_device *pdev)
