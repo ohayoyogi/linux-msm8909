@@ -5,6 +5,8 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
 #include <linux/i2c.h>
 #include <linux/extcon-provider.h>
 #include <linux/iio/consumer.h>
@@ -30,10 +32,34 @@
 #define SMB1357_IRQ_C_TERM	BIT(0)
 #define SMB1357_IRQ_E		0x54
 #define SMB1357_USB_UV_OV	(BIT(0) | BIT(2))
+#define SMB1357_IRQ_A		0x50
+#define SMB1357_IRQ_G		0x56
+/* CMD_INPUT_LIMIT bit 6: USB input suspended (system runs from the battery) */
+#define SMB1357_USB_SHUTDOWN	BIT(6)
 
-static bool readonly = true;
+/*
+ * Stock STAT pin setup: interrupt only, active low, for battery hot/cold, OTG
+ * over-current, die temperature, USBIN OV/UV, AICL done, safety timer, charge
+ * error, phase change, battery missing, low VBAT, source detect and RID.
+ */
+#define SMB1357_CFG_17		0x17
+#define SMB1357_STAT_IRQ_ONLY	BIT(4)
+#define SMB1357_STAT_MASK	(BIT(4) | BIT(1) | BIT(0))
+#define SMB1357_IRQ_CFG1	0xdf
+#define SMB1357_IRQ_CFG2	0xd3
+#define SMB1357_IRQ_CFG3	0x17
+
+/* Stock oem-hkadc_usb_tm: the comparator must hold for two 100 ms checks. */
+#define SMB1357_HOT_CHECK	msecs_to_jiffies(100)
+#define SMB1357_HOT_COUNT	2
+
+static bool readonly;
 module_param(readonly, bool, 0444);
-MODULE_PARM_DESC(readonly, "Observe only; set smb1357_charger.readonly=0 on a later supervised boot");
+MODULE_PARM_DESC(readonly, "Observe only: never write the charger");
+
+static unsigned int stat_storms;
+module_param(stat_storms, uint, 0444);
+MODULE_PARM_DESC(stat_storms, "STAT interrupt storms (each pauses STAT for 2 s)");
 
 #define SMB1357_POLL		(5 * HZ)
 
@@ -53,7 +79,20 @@ struct smb1357 {
 	bool stopping;
 	bool usb100_broken;
 	bool ready;
+	bool suspended;
 	int applied;
+	int irq;
+	struct gpio_desc *hot_gpio;
+	struct delayed_work hot_work;
+	int hot_irq;
+	int hot_count;
+	bool usb_hot;
+	bool usb_cut;
+	bool irq_parked;
+	bool irq_storm;
+	struct delayed_work irq_work;
+	unsigned long irq_window;
+	unsigned int irq_burst;
 };
 
 static const unsigned int smb1357_cables[] = {
@@ -116,6 +155,28 @@ static int smb1357_disable(struct smb1357 *chg)
 	return ret;
 }
 
+/* Must be called with lock held; needs volatile write permission (0x40 bit 6). */
+static int smb1357_irq_setup(struct smb1357 *chg)
+{
+	if (readonly || chg->irq <= 0)
+		return 0;
+	return regmap_update_bits(chg->regmap, 0x40, BIT(6), BIT(6)) ?:
+	       regmap_update_bits(chg->regmap, SMB1357_CFG_17, SMB1357_STAT_MASK,
+				  SMB1357_STAT_IRQ_ONLY) ?:
+	       regmap_write(chg->regmap, 0x07, SMB1357_IRQ_CFG1) ?:
+	       regmap_write(chg->regmap, 0x08, SMB1357_IRQ_CFG2) ?:
+	       regmap_write(chg->regmap, 0x09, SMB1357_IRQ_CFG3);
+}
+
+/* Must be called with lock held. Cuts the USB input while the connector is hot. */
+static int smb1357_usb_shutdown(struct smb1357 *chg, bool off)
+{
+	if (readonly)
+		return 0;
+	return regmap_update_bits(chg->regmap, 0x41, SMB1357_USB_SHUTDOWN,
+				  off ? SMB1357_USB_SHUTDOWN : 0);
+}
+
 static int smb1357_control(struct smb1357 *chg)
 {
 	static const int fcc_code[] = { 17, 9, 0, 0 }; /* 960, 540, 180, off */
@@ -135,6 +196,25 @@ static int smb1357_control(struct smb1357 *chg)
 	      regmap_read(chg->regmap, 0x40, &permission);
 	if (ret)
 		goto fail;
+	/* A power-on reset clears volatile write permission and the IRQ setup. */
+	if (!(permission & BIT(6))) {
+		chg->applied = -1;
+		ret = smb1357_irq_setup(chg);
+		if (ret)
+			goto fail;
+	}
+	if (chg->usb_hot) {
+		ret = smb1357_disable(chg) ?: smb1357_usb_shutdown(chg, true);
+		if (!ret)
+			chg->usb_cut = true;
+		return ret;
+	}
+	if (chg->usb_cut) {
+		ret = smb1357_usb_shutdown(chg, false);
+		if (ret)
+			goto fail;
+		chg->usb_cut = false;
+	}
 	if (chg->stopping || chg->cooling == 3 ||
 	    (chg->usb100_broken && chg->input_ua == 100000) || chg->temp <= 0 ||
 	    chg->temp >= 500 || (a & (BIT(6) | BIT(4))) ||
@@ -149,9 +229,6 @@ static int smb1357_control(struct smb1357 *chg)
 		voltage = 35; /* 4200 mV */
 	}
 	config = code | (voltage << 8) | ((chg->input_ua / 100000) << 16);
-	/* A power-on reset clears volatile write permission and invalidates limits. */
-	if (!(permission & BIT(6)))
-		chg->applied = -1;
 	if (chg->applied == config)
 		return 0;
 	ret = smb1357_disable(chg);
@@ -171,7 +248,7 @@ static int smb1357_control(struct smb1357 *chg)
 	      /* Also bound APSD-controlled current on USB100 erratum silicon. */
 	      regmap_update_bits(chg->regmap, 0x0c, 0x1f,
 				 chg->input_ua == 1200000 ? 25 : 4) ?:
-	      regmap_update_bits(chg->regmap, 0x41, 0x07,
+	      regmap_update_bits(chg->regmap, 0x41, SMB1357_USB_SHUTDOWN | 0x07,
 		(chg->usb100_broken ? 0 : BIT(2)) |
 		(chg->input_ua == 100000 ? 2 :
 		 chg->input_ua == 1200000 ? 1 : 0)) ?:
@@ -337,6 +414,18 @@ static int smb1357_get_property(struct power_supply *psy, enum power_supply_prop
 	case POWER_SUPPLY_PROP_ONLINE:
 		val->intval = online;
 		break;
+	case POWER_SUPPLY_PROP_HEALTH:
+		mutex_lock(&chg->lock);
+		if (chg->usb_hot || (chg->temp_valid && chg->temp >= 500))
+			val->intval = POWER_SUPPLY_HEALTH_OVERHEAT;
+		else if (chg->temp_valid && chg->temp <= 0)
+			val->intval = POWER_SUPPLY_HEALTH_COLD;
+		else if (!chg->temp_valid)
+			val->intval = POWER_SUPPLY_HEALTH_UNKNOWN;
+		else
+			val->intval = POWER_SUPPLY_HEALTH_GOOD;
+		mutex_unlock(&chg->lock);
+		break;
 	case POWER_SUPPLY_PROP_STATUS:
 		val->intval = status;
 		break;
@@ -364,7 +453,7 @@ static int smb1357_get_property(struct power_supply *psy, enum power_supply_prop
 	return 0;
 }
 
-/* Poll USBIN and battery temperature; no IRQ configuration writes are needed. */
+/* Poll USBIN and battery temperature; STAT only makes the next poll come sooner. */
 static void smb1357_poll(struct work_struct *work)
 {
 	struct smb1357 *chg = container_of(work, struct smb1357, poll.work);
@@ -393,8 +482,118 @@ static void smb1357_poll(struct work_struct *work)
 		extcon_set_state_sync(chg->extcon, EXTCON_USB, online);
 	power_supply_changed(chg->psy);
 
-	if (READ_ONCE(chg->ready) && !READ_ONCE(chg->stopping))
+	if (READ_ONCE(chg->ready) && !READ_ONCE(chg->stopping) &&
+	    !READ_ONCE(chg->suspended))
 		schedule_delayed_work(&chg->poll, SMB1357_POLL);
+}
+
+/* Must be called with lock held. Reading the IRQ status registers acknowledges them. */
+static void smb1357_irq_ack(struct smb1357 *chg)
+{
+	unsigned int reg, val;
+
+	for (reg = SMB1357_IRQ_A; reg <= SMB1357_IRQ_G; reg++)
+		regmap_read(chg->regmap, reg, &val);
+}
+
+/* Must be called with lock held. Ends a storm pause: acknowledge, then unmask. */
+static void smb1357_irq_unpause(struct smb1357 *chg)
+{
+	if (!chg->irq_storm)
+		return;
+	smb1357_irq_ack(chg);
+	chg->irq_storm = false;
+	chg->irq_burst = 0;
+	chg->irq_window = jiffies + HZ;
+	enable_irq(chg->irq);
+}
+
+/*
+ * A storm only pauses STAT. A paused STAT is never acknowledged, so it would
+ * stay asserted and, still armed for wakeup, end every suspend at once.
+ */
+static void smb1357_irq_resume_work(struct work_struct *work)
+{
+	struct smb1357 *chg = container_of(work, struct smb1357, irq_work.work);
+
+	mutex_lock(&chg->lock);
+	if (!chg->stopping && !chg->suspended)
+		smb1357_irq_unpause(chg);
+	mutex_unlock(&chg->lock);
+}
+
+/* STAT: reading the IRQ status registers acknowledges the latched events. */
+static irqreturn_t smb1357_stat_irq(int irq, void *data)
+{
+	struct smb1357 *chg = data;
+	struct device *dev = chg->psy->dev.parent;
+
+	pm_wakeup_dev_event(dev, 1000, false);
+	mutex_lock(&chg->lock);
+	if (chg->suspended) {
+		/* I2C may still be suspended: acknowledge after resume instead. */
+		disable_irq_nosync(irq);
+		chg->irq_parked = true;
+		mutex_unlock(&chg->lock);
+		return IRQ_HANDLED;
+	}
+	smb1357_irq_ack(chg);
+	if (time_after(jiffies, chg->irq_window)) {
+		chg->irq_window = jiffies + HZ;
+		chg->irq_burst = 0;
+	}
+	if (++chg->irq_burst > 50) {
+		/* Never storm: poll only for a while. */
+		dev_warn_ratelimited(dev, "STAT interrupt storm; paused\n");
+		disable_irq_nosync(irq);
+		chg->irq_storm = true;
+		stat_storms++;
+		if (!chg->stopping)
+			schedule_delayed_work(&chg->irq_work, 2 * HZ);
+	}
+	if (chg->ready && !chg->stopping && !chg->suspended)
+		mod_delayed_work(system_percpu_wq, &chg->poll, 0);
+	mutex_unlock(&chg->lock);
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t smb1357_hot_irq(int irq, void *data)
+{
+	struct smb1357 *chg = data;
+
+	mod_delayed_work(system_percpu_wq, &chg->hot_work, SMB1357_HOT_CHECK);
+	pm_wakeup_dev_event(chg->psy->dev.parent, 1000, false);
+	return IRQ_HANDLED;
+}
+
+static void smb1357_hot_check(struct work_struct *work)
+{
+	struct smb1357 *chg = container_of(work, struct smb1357, hot_work.work);
+	struct device *dev = chg->psy->dev.parent;
+	int hot = gpiod_get_value_cansleep(chg->hot_gpio);
+	bool changed = false;
+
+	if (hot < 0)
+		return;
+	mutex_lock(&chg->lock);
+	if (hot == chg->usb_hot) {
+		chg->hot_count = 0;
+	} else if (++chg->hot_count >= SMB1357_HOT_COUNT) {
+		chg->hot_count = 0;
+		chg->usb_hot = hot;
+		changed = true;
+		if (hot)
+			dev_crit(dev, "USB connector overheated: USB input cut off\n");
+		else
+			dev_warn(dev, "USB connector temperature normal again\n");
+		if (smb1357_control(chg))
+			dev_warn(dev, "charge control failed\n");
+	} else {
+		schedule_delayed_work(&chg->hot_work, SMB1357_HOT_CHECK);
+	}
+	mutex_unlock(&chg->lock);
+	if (changed)
+		power_supply_changed(chg->psy);
 }
 
 static int smb1357_set_property(struct power_supply *psy,
@@ -430,6 +629,7 @@ static const enum power_supply_property smb1357_props[] = {
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 	POWER_SUPPLY_PROP_CURRENT_MAX,
 	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_CHARGE_TYPE,
 	POWER_SUPPLY_PROP_USB_TYPE,
@@ -440,8 +640,8 @@ static void smb1357_external_power_changed(struct power_supply *psy)
 	struct smb1357 *chg = power_supply_get_drvdata(psy);
 
 	mutex_lock(&chg->lock);
-	if (chg->ready && !chg->stopping)
-		mod_delayed_work(system_wq, &chg->poll, 0);
+	if (chg->ready && !chg->stopping && !chg->suspended)
+		mod_delayed_work(system_percpu_wq, &chg->poll, 0);
 	mutex_unlock(&chg->lock);
 }
 
@@ -473,6 +673,9 @@ static void smb1357_stop(void *data)
 	WRITE_ONCE(chg->ready, false);
 	mutex_unlock(&chg->lock);
 	cancel_delayed_work_sync(&chg->poll);
+	cancel_delayed_work_sync(&chg->irq_work);
+	if (chg->hot_gpio)
+		cancel_delayed_work_sync(&chg->hot_work);
 	mutex_lock(&chg->lock);
 	smb1357_disable(chg);
 	mutex_unlock(&chg->lock);
@@ -573,6 +776,41 @@ static int smb1357_probe(struct i2c_client *client)
 	ret = devm_extcon_dev_register(dev, chg->extcon);
 	if (ret)
 		return ret;
+
+	INIT_DELAYED_WORK(&chg->hot_work, smb1357_hot_check);
+	INIT_DELAYED_WORK(&chg->irq_work, smb1357_irq_resume_work);
+	chg->hot_gpio = devm_gpiod_get_optional(dev, "usb-overheat", GPIOD_IN);
+	if (IS_ERR(chg->hot_gpio))
+		return dev_err_probe(dev, PTR_ERR(chg->hot_gpio), "USB overheat GPIO\n");
+	device_init_wakeup(dev, true);
+	if (chg->hot_gpio) {
+		ret = gpiod_get_value_cansleep(chg->hot_gpio);
+		if (ret < 0)
+			return ret;
+		chg->usb_hot = ret;
+		if (chg->usb_hot)
+			dev_crit(dev, "USB connector overheated at probe\n");
+		chg->hot_irq = gpiod_to_irq(chg->hot_gpio);
+		if (chg->hot_irq < 0)
+			return chg->hot_irq;
+		ret = devm_request_irq(dev, chg->hot_irq, smb1357_hot_irq,
+				       IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING,
+				       "smb1357-usb-overheat", chg);
+		if (ret)
+			return ret;
+	}
+	if (client->irq > 0 && !readonly) {
+		mutex_lock(&chg->lock);
+		chg->irq = client->irq;
+		ret = smb1357_irq_setup(chg);
+		mutex_unlock(&chg->lock);
+		if (ret)
+			return dev_err_probe(dev, ret, "cannot configure STAT\n");
+		ret = devm_request_threaded_irq(dev, client->irq, NULL, smb1357_stat_irq,
+						IRQF_ONESHOT, "smb1357-stat", chg);
+		if (ret)
+			return ret;
+	}
 	/* Last devres entry: stop work before unregistering any public object. */
 	ret = devm_add_action_or_reset(dev, smb1357_stop, chg);
 	if (ret)
@@ -582,34 +820,62 @@ static int smb1357_probe(struct i2c_client *client)
 	return 0;
 }
 
+/*
+ * Keep charging through suspend, as the stock driver did: the chip keeps its
+ * hard JEITA limits and safety timer, and STAT and the USB overheat comparator
+ * wake the system, so the limits are re-evaluated on every event.
+ */
 static int smb1357_suspend(struct device *dev)
 {
 	struct smb1357 *chg = dev_get_drvdata(dev);
 	int ret;
 
 	mutex_lock(&chg->lock);
-	chg->stopping = true;
+	chg->suspended = true;
 	mutex_unlock(&chg->lock);
 	cancel_delayed_work_sync(&chg->poll);
+	cancel_delayed_work_sync(&chg->irq_work);
 	mutex_lock(&chg->lock);
-	chg->input_ua = 100000;
-	ret = smb1357_disable(chg);
-	if (ret) {
-		chg->stopping = false;
-		schedule_delayed_work(&chg->poll, 0);
+	/* Re-check temperature and limits once more before sleeping. */
+	ret = smb1357_control(chg);
+	/* Sleep with STAT released and unmasked, so only new events wake. */
+	if (chg->irq > 0) {
+		smb1357_irq_ack(chg);
+		smb1357_irq_unpause(chg);
 	}
 	mutex_unlock(&chg->lock);
-	return ret;
+	if (ret)
+		dev_warn(dev, "charge control failed before suspend\n");
+	if (device_may_wakeup(dev)) {
+		if (chg->irq > 0)
+			enable_irq_wake(chg->irq);
+		if (chg->hot_gpio)
+			enable_irq_wake(chg->hot_irq);
+	}
+	return 0;
 }
 
 static int smb1357_resume(struct device *dev)
 {
 	struct smb1357 *chg = dev_get_drvdata(dev);
 
+	if (device_may_wakeup(dev)) {
+		if (chg->irq > 0)
+			disable_irq_wake(chg->irq);
+		if (chg->hot_gpio)
+			disable_irq_wake(chg->hot_irq);
+	}
 	mutex_lock(&chg->lock);
-	chg->stopping = false;
+	chg->suspended = false;
+	if (chg->irq_parked) {
+		smb1357_irq_ack(chg);
+		chg->irq_parked = false;
+		enable_irq(chg->irq);
+	}
 	mutex_unlock(&chg->lock);
 	schedule_delayed_work(&chg->poll, 0);
+	if (chg->hot_gpio)
+		mod_delayed_work(system_percpu_wq, &chg->hot_work, 0);
 	return 0;
 }
 
