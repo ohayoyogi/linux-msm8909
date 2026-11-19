@@ -4,8 +4,9 @@
 
 enum q6voice_path_type {
 	Q6VOICE_PATH_VOICE	= 0,
-	/* TODO: Q6VOICE_PATH_VOIP	= 1, */
-	/* TODO: Q6VOICE_PATH_VOLTE	= 2, */
+	/* The modem's IMS voice: MVM session "default volte voice" */
+	Q6VOICE_PATH_VOLTE	= 1,
+	/* TODO: Q6VOICE_PATH_VOIP, */
 	/* TODO: Q6VOICE_PATH_VOICE2	= 3, */
 	/* TODO: Q6VOICE_PATH_QCHAT	= 4, */
 	/* TODO: Q6VOICE_PATH_VOWLAN	= 5, */

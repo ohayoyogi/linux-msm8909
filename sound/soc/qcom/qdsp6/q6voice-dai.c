@@ -11,12 +11,17 @@
 
 #define DRV_NAME	"q6voice-dai"
 
+static enum q6voice_path_type q6voice_dai_path(struct snd_soc_dai *dai)
+{
+	return dai->id == VOLTE ? Q6VOICE_PATH_VOLTE : Q6VOICE_PATH_VOICE;
+}
+
 static int q6voice_dai_startup(struct snd_pcm_substream *substream,
 			       struct snd_soc_dai *dai)
 {
 	struct q6voice *v = snd_soc_dai_get_drvdata(dai);
 
-	return q6voice_start(v, Q6VOICE_PATH_VOICE, substream->stream);
+	return q6voice_start(v, q6voice_dai_path(dai), substream->stream);
 }
 
 static void q6voice_dai_shutdown(struct snd_pcm_substream *substream,
@@ -24,7 +29,7 @@ static void q6voice_dai_shutdown(struct snd_pcm_substream *substream,
 {
 	struct q6voice *v = snd_soc_dai_get_drvdata(dai);
 
-	q6voice_stop(v, Q6VOICE_PATH_VOICE, substream->stream);
+	q6voice_stop(v, q6voice_dai_path(dai), substream->stream);
 }
 
 static struct snd_soc_dai_ops q6voice_dai_ops = {
@@ -57,6 +62,29 @@ static struct snd_soc_dai_driver q6voice_dais[] = {
 		},
 		.ops = &q6voice_dai_ops,
 	},
+	{
+		.id = VOLTE,
+		.name = "VoLTE",
+		.playback = {
+			.stream_name =	"VoLTE Playback",
+			.formats =	SNDRV_PCM_FMTBIT_S16_LE,
+			.rates =	SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000,
+			.rate_min =	8000,
+			.rate_max =	16000,
+			.channels_min =	1,
+			.channels_max =	1,
+		},
+		.capture = {
+			.stream_name =	"VoLTE Capture",
+			.formats =	SNDRV_PCM_FMTBIT_S16_LE,
+			.rates =	SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000,
+			.rate_min =	8000,
+			.rate_max =	16000,
+			.channels_min =	1,
+			.channels_max =	1,
+		},
+		.ops = &q6voice_dai_ops,
+	},
 };
 
 /* FIXME: Use codec2codec instead */
@@ -84,10 +112,11 @@ static int q6voice_get_mixer(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_
 	struct soc_mixer_control *mc =
 		(struct soc_mixer_control *)kcontrol->private_value;
 	struct q6voice *v = snd_soc_component_get_drvdata(c);
-	bool capture = !!mc->shift;
+	bool capture = mc->shift & 1;
+	enum q6voice_path_type path = mc->shift >> 1;
 
 	ucontrol->value.integer.value[0] =
-		q6voice_get_port(v, Q6VOICE_PATH_VOICE, capture) == mc->reg;
+		q6voice_get_port(v, path, capture) == mc->reg;
 	return 0;
 }
 
@@ -99,12 +128,13 @@ static int q6voice_put_mixer(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_
 		(struct soc_mixer_control *)kcontrol->private_value;
 	struct q6voice *v = snd_soc_component_get_drvdata(c);
 	bool val = !!ucontrol->value.integer.value[0];
-	bool capture = !!mc->shift;
+	bool capture = mc->shift & 1;
+	enum q6voice_path_type path = mc->shift >> 1;
 
 	if (val)
-		q6voice_set_port(v, Q6VOICE_PATH_VOICE, capture, mc->reg);
-	else if (q6voice_get_port(v, Q6VOICE_PATH_VOICE, capture) == mc->reg)
-		q6voice_set_port(v, Q6VOICE_PATH_VOICE, capture, 0);
+		q6voice_set_port(v, path, capture, mc->reg);
+	else if (q6voice_get_port(v, path, capture) == mc->reg)
+		q6voice_set_port(v, path, capture, 0);
 
 	snd_soc_dapm_mixer_update_power(dapm, kcontrol, val, NULL);
 	return 1;
@@ -123,29 +153,55 @@ static const struct snd_kcontrol_new voice_tx_mixer_controls[] = {
 		       q6voice_get_mixer, q6voice_put_mixer),
 };
 
+#define VOLTE_TX	((Q6VOICE_PATH_VOLTE << 1) | 1)
+#define VOLTE_RX	(Q6VOICE_PATH_VOLTE << 1)
+
+static const struct snd_kcontrol_new volte_tx_mixer_controls[] = {
+	SOC_SINGLE_EXT("PRI_MI2S_TX", PRIMARY_MI2S_TX, VOLTE_TX, 1, 0,
+		       q6voice_get_mixer, q6voice_put_mixer),
+	SOC_SINGLE_EXT("SEC_MI2S_TX", SECONDARY_MI2S_TX, VOLTE_TX, 1, 0,
+		       q6voice_get_mixer, q6voice_put_mixer),
+	SOC_SINGLE_EXT("TERT_MI2S_TX", TERTIARY_MI2S_TX, VOLTE_TX, 1, 0,
+		       q6voice_get_mixer, q6voice_put_mixer),
+	SOC_SINGLE_EXT("QUAT_MI2S_TX", QUATERNARY_MI2S_TX, VOLTE_TX, 1, 0,
+		       q6voice_get_mixer, q6voice_put_mixer),
+	SOC_SINGLE_EXT("QUIN_MI2S_TX", QUINARY_MI2S_TX, VOLTE_TX, 1, 0,
+		       q6voice_get_mixer, q6voice_put_mixer),
+};
+
 static const struct snd_kcontrol_new primary_mi2s_rx_mixer_controls[] = {
 	SOC_SINGLE_EXT("CS-Voice", PRIMARY_MI2S_RX, 0, 1, 0,
-		       q6voice_get_mixer, q6voice_put_mixer)
+		       q6voice_get_mixer, q6voice_put_mixer),
+	SOC_SINGLE_EXT("VoLTE", PRIMARY_MI2S_RX, VOLTE_RX, 1, 0,
+		       q6voice_get_mixer, q6voice_put_mixer),
 };
 
 static const struct snd_kcontrol_new secondary_mi2s_rx_mixer_controls[] = {
 	SOC_SINGLE_EXT("CS-Voice", SECONDARY_MI2S_RX, 0, 1, 0,
-		       q6voice_get_mixer, q6voice_put_mixer)
+		       q6voice_get_mixer, q6voice_put_mixer),
+	SOC_SINGLE_EXT("VoLTE", SECONDARY_MI2S_RX, VOLTE_RX, 1, 0,
+		       q6voice_get_mixer, q6voice_put_mixer),
 };
 
 static const struct snd_kcontrol_new tertiary_mi2s_rx_mixer_controls[] = {
 	SOC_SINGLE_EXT("CS-Voice", TERTIARY_MI2S_RX, 0, 1, 0,
-		       q6voice_get_mixer, q6voice_put_mixer)
+		       q6voice_get_mixer, q6voice_put_mixer),
+	SOC_SINGLE_EXT("VoLTE", TERTIARY_MI2S_RX, VOLTE_RX, 1, 0,
+		       q6voice_get_mixer, q6voice_put_mixer),
 };
 
 static const struct snd_kcontrol_new quaternary_mi2s_rx_mixer_controls[] = {
 	SOC_SINGLE_EXT("CS-Voice", QUATERNARY_MI2S_RX, 0, 1, 0,
-		       q6voice_get_mixer, q6voice_put_mixer)
+		       q6voice_get_mixer, q6voice_put_mixer),
+	SOC_SINGLE_EXT("VoLTE", QUATERNARY_MI2S_RX, VOLTE_RX, 1, 0,
+		       q6voice_get_mixer, q6voice_put_mixer),
 };
 
 static const struct snd_kcontrol_new quinary_mi2s_rx_mixer_controls[] = {
 	SOC_SINGLE_EXT("CS-Voice", QUINARY_MI2S_RX, 0, 1, 0,
-		       q6voice_get_mixer, q6voice_put_mixer)
+		       q6voice_get_mixer, q6voice_put_mixer),
+	SOC_SINGLE_EXT("VoLTE", QUINARY_MI2S_RX, VOLTE_RX, 1, 0,
+		       q6voice_get_mixer, q6voice_put_mixer),
 };
 
 static const struct snd_soc_dapm_widget q6voice_dapm_widgets[] = {
@@ -154,6 +210,11 @@ static const struct snd_soc_dapm_widget q6voice_dapm_widgets[] = {
 	SND_SOC_DAPM_MIXER("CS-Voice Capture Mixer", SND_SOC_NOPM, 0, 0,
 			   voice_tx_mixer_controls,
 			   ARRAY_SIZE(voice_tx_mixer_controls)),
+	SND_SOC_DAPM_AIF_IN("VoLTE_DL1", "VoLTE Playback", 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_OUT("VoLTE_UL1", "VoLTE Capture", 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_MIXER("VoLTE Capture Mixer", SND_SOC_NOPM, 0, 0,
+			   volte_tx_mixer_controls,
+			   ARRAY_SIZE(volte_tx_mixer_controls)),
 	SND_SOC_DAPM_MIXER("PRI_MI2S_RX Voice Mixer", SND_SOC_NOPM, 0, 0,
 			   primary_mi2s_rx_mixer_controls,
 			   ARRAY_SIZE(primary_mi2s_rx_mixer_controls)),
@@ -178,6 +239,19 @@ static const struct snd_soc_dapm_route q6voice_dapm_routes[] = {
 	{ "CS-Voice Capture Mixer",	"QUAT_MI2S_TX",	"QUAT_MI2S_TX" },
 	{ "CS-Voice Capture Mixer",	"QUIN_MI2S_TX",	"QUIN_MI2S_TX" },
 	{ "CS-VOICE_UL1",		NULL,		"CS-Voice Capture Mixer" },
+
+	{ "VoLTE Capture Mixer",	"PRI_MI2S_TX",	"PRI_MI2S_TX" },
+	{ "VoLTE Capture Mixer",	"SEC_MI2S_TX",	"SEC_MI2S_TX" },
+	{ "VoLTE Capture Mixer",	"TERT_MI2S_TX",	"TERT_MI2S_TX" },
+	{ "VoLTE Capture Mixer",	"QUAT_MI2S_TX",	"QUAT_MI2S_TX" },
+	{ "VoLTE Capture Mixer",	"QUIN_MI2S_TX",	"QUIN_MI2S_TX" },
+	{ "VoLTE_UL1",			NULL,		"VoLTE Capture Mixer" },
+
+	{ "PRI_MI2S_RX Voice Mixer",	"VoLTE",	"VoLTE_DL1" },
+	{ "SEC_MI2S_RX Voice Mixer",	"VoLTE",	"VoLTE_DL1" },
+	{ "TERT_MI2S_RX Voice Mixer",	"VoLTE",	"VoLTE_DL1" },
+	{ "QUAT_MI2S_RX Voice Mixer",	"VoLTE",	"VoLTE_DL1" },
+	{ "QUIN_MI2S_RX Voice Mixer",	"VoLTE",	"VoLTE_DL1" },
 
 	{ "PRI_MI2S_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
 	{ "SEC_MI2S_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
