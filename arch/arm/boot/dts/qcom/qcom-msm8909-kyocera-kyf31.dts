@@ -458,6 +458,11 @@
 	};
 };
 
+/* Adreno 304, render only: the display is on the MDP3 driver (msm.separate_gpu_kms=1) */
+&gpu {
+	status = "okay";
+};
+
 &lpass {
 	status = "reserved"; /* controlled by QDSP6 */
 };
