@@ -8,6 +8,7 @@
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <dt-bindings/sound/qcom,q6asm.h>
+#include <dt-bindings/sound/qcom,q6voice.h>
 #include <dt-bindings/soc/qcom,memshare.h>
 
 /*
@@ -552,6 +553,15 @@
 
 		cpu {
 			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
+		};
+	};
+
+	/* Call audio of the modem's IMS calls (au is LTE only), opened while a call is up */
+	volte-dai-link {
+		link-name = "VoLTE";
+
+		cpu {
+			sound-dai = <&q6voicedai VOLTE>;
 		};
 	};
 
