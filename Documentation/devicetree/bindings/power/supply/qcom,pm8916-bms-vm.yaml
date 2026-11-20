@@ -41,6 +41,14 @@ properties:
       - const: fifo
       - const: state_chg
 
+  io-channels:
+    items:
+      - description: ADC channel of the battery voltage
+
+  io-channel-names:
+    items:
+      - const: vbat
+
   monitored-battery: true
 
   power-supplies: true
