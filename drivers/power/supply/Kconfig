@@ -760,6 +760,7 @@ config SMB1360_DEBUG
 config BATTERY_PM8916_BMS_VM
 	tristate "Qualcomm PM8916 BMS-VM support"
 	depends on MFD_SPMI_PMIC || COMPILE_TEST
+	depends on IIO
 	help
 	  Say Y to add support for Voltage Mode BMS block found in some
 	  Qualcomm PMICs such as PM8916. This hardware block provides

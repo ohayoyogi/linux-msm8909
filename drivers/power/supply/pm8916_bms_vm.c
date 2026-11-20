@@ -4,6 +4,7 @@
  */
 
 #include <linux/errno.h>
+#include <linux/iio/consumer.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
@@ -48,6 +49,7 @@ struct pm8916_bms_vm_battery {
 	struct power_supply *battery;
 	struct power_supply_battery_info *info;
 	struct regmap *regmap;
+	struct iio_channel *vbat_chan;
 	unsigned int reg;
 	unsigned int last_ocv;
 	unsigned int last_ocv_raw;
@@ -63,6 +65,25 @@ struct pm8916_bms_vm_battery {
 static unsigned int pm8916_bms_vm_raw_to_uv(unsigned int raw)
 {
 	return raw * 300 - 100000;
+}
+
+/*
+ * The FIFO only fills after a minute or so in S2, and every suspend restarts
+ * the state machine. A phone that wakes for a few seconds at a time therefore
+ * never gets a FIFO update, and the OCV register only changes after a long
+ * enough sleep, so the voltage and capacity could stay unchanged for hours.
+ * Read the battery voltage from the VADC instead where it is wired up.
+ */
+static int pm8916_bms_vm_read_vbat(struct pm8916_bms_vm_battery *bat, int *uv)
+{
+	int ret;
+
+	if (!bat->vbat_chan)
+		return -ENODEV;
+
+	/* The VADC reports microvolts */
+	ret = iio_read_channel_processed(bat->vbat_chan, uv);
+	return ret < 0 ? ret : 0;
 }
 
 static int pm8916_bms_vm_battery_get_property(struct power_supply *psy,
@@ -106,7 +127,8 @@ static int pm8916_bms_vm_battery_get_property(struct power_supply *psy,
 		return 0;
 
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
-		val->intval = bat->vbat_now;
+		if (pm8916_bms_vm_read_vbat(bat, &val->intval))
+			val->intval = bat->vbat_now;
 		return 0;
 
 	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
@@ -233,6 +255,14 @@ static int pm8916_bms_vm_battery_probe(struct platform_device *pdev)
 	if (!bat->regmap)
 		return -ENODEV;
 
+	bat->vbat_chan = devm_iio_channel_get(dev, "vbat");
+	if (IS_ERR(bat->vbat_chan)) {
+		ret = PTR_ERR(bat->vbat_chan);
+		if (ret != -ENODEV)
+			return dev_err_probe(dev, ret, "Unable to get the vbat channel\n");
+		bat->vbat_chan = NULL;
+	}
+
 	ret = device_property_read_u32(dev, "reg", &bat->reg);
 	if (ret < 0)
 		return -EINVAL;
@@ -330,7 +360,7 @@ error:
 static int pm8916_bms_vm_battery_resume(struct platform_device *pdev)
 {
 	struct pm8916_bms_vm_battery *bat = platform_get_drvdata(pdev);
-	int ret;
+	int ret, supplied, uv;
 	unsigned int tmp;
 
 	ret = regmap_bulk_read(bat->regmap,
@@ -347,6 +377,20 @@ static int pm8916_bms_vm_battery_resume(struct platform_device *pdev)
 		bat->last_ocv_raw = tmp;
 		bat->last_ocv = pm8916_bms_vm_raw_to_uv(tmp);
 		bat->fake_ocv = bat->last_ocv;
+	} else if (!pm8916_bms_vm_read_vbat(bat, &uv)) {
+		/*
+		 * No new OCV. After a short sleep the battery has not settled:
+		 * on the KYF31 the voltage here was still about 0.05v below the
+		 * OCV measured after a long sleep (and the VADC reads some 0.02v
+		 * below the BMS). So do not take it as the OCV, but use it as a
+		 * bound: without a charger the OCV only falls, and an estimate
+		 * far above the voltage now is stale, for example after hours
+		 * of short sleeps and short wakeups that never fill the FIFO.
+		 */
+		supplied = power_supply_am_i_supplied(bat->battery);
+		uv += 75000; /* 0.075v */
+		if (supplied <= 0 && uv < bat->fake_ocv)
+			bat->fake_ocv = uv;
 	}
 
 	ret = regmap_write(bat->regmap,
