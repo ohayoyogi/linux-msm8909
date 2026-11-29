@@ -10,7 +10,7 @@ maintainers:
   - ohayoyogi <77435669+ohayoyogi@users.noreply.github.com>
 
 description: |
-  External charger with USBIN VBUS extcon notification. The KYF31 driver uses
+  External charger with USBIN VBUS extcon and USB role switch notification. The KYF31 driver uses
   stock battery charging limits and the PM8916 ratiometric battery thermistor.
   Cooling states 0, 1, 2, 3 limit charging to 960, 540, 180, 0 mA respectively.
 
@@ -38,6 +38,13 @@ properties:
   power-supplies:
     maxItems: 1
     description: USB gadget supply reporting the negotiated current budget.
+
+  usb-role-switch:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      USB controller role switch told about VBUS on USBIN, device with VBUS and
+      none without, for boards where VBUS reaches only this charger. Optional;
+      the controller works without it.
 
   io-channels:
     maxItems: 1

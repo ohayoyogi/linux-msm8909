@@ -12,6 +12,7 @@
 #include <linux/iio/consumer.h>
 #include <linux/mutex.h>
 #include <linux/thermal.h>
+#include <linux/usb/role.h>
 #include <linux/module.h>
 #include <linux/pm.h>
 #include <linux/power_supply.h>
@@ -93,6 +94,7 @@ struct smb1357 {
 	struct delayed_work irq_work;
 	unsigned long irq_window;
 	unsigned int irq_burst;
+	int role_online;
 };
 
 static const unsigned int smb1357_cables[] = {
@@ -453,6 +455,35 @@ static int smb1357_get_property(struct power_supply *psy, enum power_supply_prop
 	return 0;
 }
 
+/*
+ * VBUS reaches only USBIN here, so the USB controller cannot see a cable.
+ * Unplugged, it stayed "suspended" with the pull-up on as if the host had only
+ * suspended the bus. Tell its role switch ("usb-role-switch" phandle) instead:
+ * device with VBUS, none without. Optional, so USB keeps working without this
+ * driver: if the switch is not registered yet, retry on the next poll. Only
+ * called from the poll work, which owns role_online.
+ */
+static void smb1357_update_role(struct smb1357 *chg, int online)
+{
+	struct device *dev = chg->psy->dev.parent;
+	struct usb_role_switch *sw;
+	int ret;
+
+	online = !!online;
+	if (online == chg->role_online)
+		return;
+	sw = usb_role_switch_get(dev);
+	if (IS_ERR_OR_NULL(sw))
+		return;
+	ret = usb_role_switch_set_role(sw, online ? USB_ROLE_DEVICE : USB_ROLE_NONE);
+	usb_role_switch_put(sw);
+	if (ret) {
+		dev_warn_ratelimited(dev, "cannot set USB role: %d\n", ret);
+		return;
+	}
+	chg->role_online = online;
+}
+
 /* Poll USBIN and battery temperature; STAT only makes the next poll come sooner. */
 static void smb1357_poll(struct work_struct *work)
 {
@@ -478,8 +509,10 @@ static void smb1357_poll(struct work_struct *work)
 	if (smb1357_control(chg))
 		dev_warn_ratelimited(chg->psy->dev.parent, "charge control failed; charging disabled if I2C reachable\n");
 	mutex_unlock(&chg->lock);
-	if (!smb1357_status(chg, &online, &status, &type))
+	if (!smb1357_status(chg, &online, &status, &type)) {
 		extcon_set_state_sync(chg->extcon, EXTCON_USB, online);
+		smb1357_update_role(chg, online);
+	}
 	power_supply_changed(chg->psy);
 
 	if (READ_ONCE(chg->ready) && !READ_ONCE(chg->stopping) &&
@@ -725,6 +758,7 @@ static int smb1357_probe(struct i2c_client *client)
 	chg->negotiated_ua = 100000;
 	chg->input_ceiling = 1200000;
 	chg->applied = -1;
+	chg->role_online = -1;
 	chg->therm = devm_iio_channel_get(dev, "batt-therm");
 	if (IS_ERR(chg->therm))
 		return dev_err_probe(dev, PTR_ERR(chg->therm), "battery ADC unavailable\n");

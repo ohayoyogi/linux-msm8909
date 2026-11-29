@@ -402,6 +402,8 @@
 		pinctrl-0 = <&charger_default>;
 		pinctrl-names = "default";
 		power-supplies = <&usb>;
+		/* VBUS reaches only USBIN: tell the controller about the cable */
+		usb-role-switch = <&usb>;
 		io-channels = <&pm8916_vadc 0x30>;
 		io-channel-names = "batt-therm";
 		#cooling-cells = <2>;
