@@ -36,10 +36,30 @@
 #define PM8916_WDT_MIN_TIMEOUT		1
 #define PM8916_WDT_MAX_TIMEOUT		127
 
+/*
+ * In system sleep nothing in user space can pet the watchdog, so it used to
+ * be stopped, and a hang in suspend-to-idle (no CPU ever wakes) then lasted
+ * until something else reset the phone, sometimes hours. With sleep_timeout
+ * set, an active watchdog keeps running in sleep with a bark after
+ * sleep_timeout - SLEEP_BITE_DELAY seconds: the bark interrupt stays enabled
+ * (IRQF_NO_SUSPEND) and its handler pets the watchdog without waking the
+ * system, so a working system only takes a short interrupt, while a hung one
+ * is reset SLEEP_BITE_DELAY seconds later.
+ */
+#define SLEEP_BITE_DELAY		15
+
+static unsigned int sleep_timeout = 120;
+module_param(sleep_timeout, uint, 0644);
+MODULE_PARM_DESC(sleep_timeout,
+		 "Keep an active watchdog running in system sleep, resetting after this many seconds without a pet (0 = stop it in sleep)");
+
 struct pm8916_wdt {
 	struct regmap *regmap;
 	struct watchdog_device wdev;
 	u32 baseaddr;
+	bool has_irq;
+	bool in_sleep;
+	unsigned int sleep_pets;
 };
 
 static int pm8916_wdt_start(struct watchdog_device *wdev)
@@ -104,6 +124,13 @@ static irqreturn_t pm8916_wdt_isr(int irq, void *arg)
 {
 	struct pm8916_wdt *wdt = arg;
 	int err, sts;
+
+	if (READ_ONCE(wdt->in_sleep)) {
+		/* Still alive in sleep: pet, and let the system sleep on */
+		pm8916_wdt_ping(&wdt->wdev);
+		wdt->sleep_pets++;
+		return IRQ_HANDLED;
+	}
 
 	err = regmap_read(wdt->regmap, wdt->baseaddr + PON_INT_RT_STS, &sts);
 	if (err)
@@ -172,11 +199,12 @@ static int pm8916_wdt_probe(struct platform_device *pdev)
 
 	irq = platform_get_irq(pdev, 0);
 	if (irq > 0) {
-		err = devm_request_irq(dev, irq, pm8916_wdt_isr, 0,
+		err = devm_request_irq(dev, irq, pm8916_wdt_isr, IRQF_NO_SUSPEND,
 				       "pm8916_wdt", wdt);
 		if (err)
 			return err;
 
+		wdt->has_irq = true;
 		wdt->wdev.info = &pm8916_wdt_pt_ident;
 	} else {
 		if (irq == -EPROBE_DEFER)
@@ -229,6 +257,8 @@ static int pm8916_wdt_probe(struct platform_device *pdev)
 
 	watchdog_init_timeout(&wdt->wdev, 0, dev);
 	pm8916_wdt_configure_timers(&wdt->wdev);
+	/* A reboot into the bootloader (fastboot) must not be reset under it */
+	watchdog_stop_on_reboot(&wdt->wdev);
 
 	return devm_watchdog_register_device(dev, &wdt->wdev);
 }
@@ -236,21 +266,40 @@ static int pm8916_wdt_probe(struct platform_device *pdev)
 static int __maybe_unused pm8916_wdt_suspend(struct device *dev)
 {
 	struct pm8916_wdt *wdt = dev_get_drvdata(dev);
+	unsigned int timeout = min(sleep_timeout, PM8916_WDT_MAX_TIMEOUT);
 
-	if (watchdog_active(&wdt->wdev))
+	if (!watchdog_active(&wdt->wdev))
+		return 0;
+
+	if (!wdt->has_irq || timeout <= SLEEP_BITE_DELAY)
 		return pm8916_wdt_stop(&wdt->wdev);
 
-	return 0;
+	regmap_write(wdt->regmap, wdt->baseaddr + PON_PMIC_WD_RESET_S1_TIMER,
+		     timeout - SLEEP_BITE_DELAY);
+	regmap_write(wdt->regmap, wdt->baseaddr + PON_PMIC_WD_RESET_S2_TIMER,
+		     SLEEP_BITE_DELAY);
+	wdt->sleep_pets = 0;
+	WRITE_ONCE(wdt->in_sleep, true);
+
+	return pm8916_wdt_ping(&wdt->wdev);
 }
 
 static int __maybe_unused pm8916_wdt_resume(struct device *dev)
 {
 	struct pm8916_wdt *wdt = dev_get_drvdata(dev);
 
-	if (watchdog_active(&wdt->wdev))
-		return pm8916_wdt_start(&wdt->wdev);
+	if (!watchdog_active(&wdt->wdev))
+		return 0;
 
-	return 0;
+	if (READ_ONCE(wdt->in_sleep)) {
+		WRITE_ONCE(wdt->in_sleep, false);
+		if (wdt->sleep_pets)
+			dev_info(dev, "petted %u times in sleep\n", wdt->sleep_pets);
+		pm8916_wdt_configure_timers(&wdt->wdev);
+		return pm8916_wdt_ping(&wdt->wdev);
+	}
+
+	return pm8916_wdt_start(&wdt->wdev);
 }
 
 static SIMPLE_DEV_PM_OPS(pm8916_wdt_pm_ops, pm8916_wdt_suspend,
