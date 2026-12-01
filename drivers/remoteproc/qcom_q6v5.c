@@ -316,6 +316,16 @@ int qcom_q6v5_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
 	if (ret)
 		return ret;
 
+	/*
+	 * A remote crash must wake the system: otherwise it is only handled at
+	 * the next resume, and the remote stays down (e.g. no modem service)
+	 * for as long as the system happens to sleep.
+	 */
+	if (enable_irq_wake(q6v5->wdog_irq))
+		dev_warn(&pdev->dev, "cannot wake on the watchdog irq\n");
+	if (enable_irq_wake(q6v5->fatal_irq))
+		dev_warn(&pdev->dev, "cannot wake on the fatal irq\n");
+
 	q6v5->ready_irq = platform_get_irq_byname(pdev, "ready");
 	if (q6v5->ready_irq < 0)
 		return q6v5->ready_irq;
