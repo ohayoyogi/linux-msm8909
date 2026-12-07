@@ -1,0 +1,555 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+/dts-v1/;
+
+#include "qcom-msm8909-pm8916.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/sound/qcom,q6afe.h>
+#include <dt-bindings/sound/qcom,q6asm.h>
+#include <dt-bindings/sound/qcom,q6voice.h>
+#include <dt-bindings/soc/qcom,memshare.h>
+
+/*
+ * Kyocera Gratina 4G (KYF39): the later board of the KYF31's design (stock
+ * "kcBoard"), an MSM8909 flip phone with a PM8916. Same memory map, panel
+ * supplies and outer display as the KYF31, but the peripherals moved to other
+ * I2C buses and GPIOs, the charger is an SMB358 behind a USB Type-C port, and
+ * the camera is a different module (not supported here). Pins are from the
+ * stock device tree (kcBoard rev30).
+ */
+/ {
+	model = "Kyocera Gratina 4G (KYF39)";
+	compatible = "kyocera,kyf39", "qcom,msm8909";
+	chassis-type = "handset";
+
+	aliases {
+		mmc0 = &sdhc_1;
+		mmc1 = &sdhc_2;
+	};
+
+	/* lk2nd fills in the command line and the initramfs */
+	chosen { };
+
+	reserved-memory {
+		/* Reserved by the stock firmware ("kc_region"); not used by Linux */
+		kc@8da00000 {
+			reg = <0x8da00000 0x600000>;
+			no-map;
+		};
+
+		/*
+		 * The boot splash lk2nd scans out (IBUF_ADDR 0x83200000), which the display
+		 * driver adopts: the stock splash area.
+		 */
+		mdp3_splash: splash@83000000 {
+			reg = <0x83000000 0xc00000>;
+			no-map;
+		};
+
+		/* Handed to the modem through memshare (stock: 2 MiB for the "modem" client) */
+		memshare_mem: memshare {
+			size = <0x200000>;
+			alignment = <0x100000>;
+			alloc-ranges = <0x86800000 0x8000000>;
+			no-map;
+		};
+	};
+
+	/* Stock "oem_batt_data": 1500 mAh; OCV at 25 C from its pc-temp-ocv-lut */
+	battery: battery {
+		compatible = "simple-battery";
+		charge-full-design-microamp-hours = <1500000>;
+		voltage-min-design-microvolt = <3400000>;
+		voltage-max-design-microvolt = <4300000>;
+		charge-term-current-microamp = <100000>;
+		constant-charge-current-max-microamp = <960000>;
+		constant-charge-voltage-max-microvolt = <4300000>;
+		ocv-capacity-celsius = <25>;
+		ocv-capacity-table-0 = <4248000 100>,
+					      <4191000 95>,
+					      <4142000 90>,
+					      <4098000 85>,
+					      <4056000 80>,
+					      <4004000 75>,
+					      <3964000 70>,
+					      <3927000 65>,
+					      <3887000 60>,
+					      <3855000 55>,
+					      <3830000 50>,
+					      <3811000 45>,
+					      <3795000 40>,
+					      <3782000 35>,
+					      <3770000 30>,
+					      <3759000 25>,
+					      <3740000 20>,
+					      <3717000 16>,
+					      <3701000 13>,
+					      <3693000 11>,
+					      <3691000 10>,
+					      <3689000 9>,
+					      <3687000 8>,
+					      <3685000 7>,
+					      <3683000 6>,
+					      <3678000 5>,
+					      <3664000 4>,
+					      <3640000 3>,
+					      <3604000 2>,
+					      <3544000 1>,
+					      <3400000 0>;
+	};
+
+	/* The earpiece amplifier (stock "piezo_rec_shdn_n"), GPIO 1 on this board */
+	earpiece_amp: audio-amplifier {
+		compatible = "simple-audio-amplifier";
+		enable-gpios = <&tlmm 1 GPIO_ACTIVE_HIGH>;
+		sound-name-prefix = "Earpiece Amp";
+		pinctrl-names = "default";
+		pinctrl-0 = <&earpiece_amp_default>;
+	};
+
+	/*
+	 * The modem asks for memory during its initialisation; without an answer it may stop
+	 * with "Watchdog detects stalled initialization".
+	 */
+	memshare {
+		compatible = "qcom,memshare";
+		qcom,legacy-client = <&memshare_modem>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		mpss@0 {
+			reg = <MEMSHARE_PROC_MPSS_V01>;
+			qcom,qrtr-node = <0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* The KYF31's modem allocates as client 0 and frees as client 1 */
+			memshare_modem: modem@0 {
+				reg = <0>;
+				memory-region = <&memshare_mem>;
+			};
+
+			modem@1 {
+				reg = <1>;
+			};
+		};
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+
+		pinctrl-0 = <&lid_default>;
+		pinctrl-names = "default";
+
+		event-lid {
+			label = "Lid";
+			gpios = <&tlmm 25 GPIO_ACTIVE_LOW>;
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_LID>;
+			debounce-interval = <25>;
+			wakeup-source;
+		};
+	};
+
+	keypad {
+		compatible = "gpio-matrix-keypad";
+
+		pinctrl-0 = <&keypad_row_default &keypad_col_default>;
+		pinctrl-names = "default";
+
+		col-scan-delay-us = <1>;
+		debounce-delay-ms = <25>;
+		gpio-activelow;
+		linux,no-autorepeat;
+		wakeup-source;
+
+		row-gpios = <&tlmm 94 GPIO_ACTIVE_LOW>,
+			    <&tlmm 97 GPIO_ACTIVE_LOW>,
+			    <&tlmm 96 GPIO_ACTIVE_LOW>,
+			    <&tlmm 90 GPIO_ACTIVE_LOW>,
+			    <&tlmm 98 GPIO_ACTIVE_LOW>,
+			    <&tlmm 91 GPIO_ACTIVE_LOW>;
+
+		col-gpios = <&tlmm 16 GPIO_ACTIVE_LOW>,
+			    <&tlmm 17 GPIO_ACTIVE_LOW>,
+			    <&tlmm 34 GPIO_ACTIVE_LOW>,
+			    <&tlmm 57 GPIO_ACTIVE_LOW>,
+			    <&tlmm 92 GPIO_ACTIVE_LOW>,
+			    <&tlmm 111 GPIO_ACTIVE_LOW>,
+			    <&tlmm 28 GPIO_ACTIVE_LOW>,
+			    <&tlmm 33 GPIO_ACTIVE_LOW>;
+
+		/*
+		 * Codes as the stock kernel reports them (KEY_F1..F4 are the soft, mail and
+		 * browser keys). Unlike the KYF31 there are no engraved F keys (KEY_F5..F7).
+		 */
+		linux,keymap = <
+			MATRIX_KEY(0, 0, KEY_1)
+			MATRIX_KEY(0, 1, KEY_4)
+			MATRIX_KEY(0, 2, KEY_7)
+			MATRIX_KEY(0, 3, KEY_KPASTERISK)
+			MATRIX_KEY(0, 4, KEY_F4)
+			MATRIX_KEY(1, 0, KEY_2)
+			MATRIX_KEY(1, 1, KEY_5)
+			MATRIX_KEY(1, 2, KEY_8)
+			MATRIX_KEY(1, 3, KEY_0)
+			MATRIX_KEY(1, 4, KEY_F3)
+			MATRIX_KEY(2, 0, KEY_3)
+			MATRIX_KEY(2, 1, KEY_6)
+			MATRIX_KEY(2, 2, KEY_9)
+			MATRIX_KEY(2, 3, KEY_NUMERIC_POUND)
+			MATRIX_KEY(2, 4, KEY_CLEAR)
+			MATRIX_KEY(3, 5, KEY_ENTER)
+			MATRIX_KEY(3, 6, KEY_UP)
+			MATRIX_KEY(3, 7, KEY_RIGHT)
+			MATRIX_KEY(4, 6, KEY_LEFT)
+			MATRIX_KEY(4, 7, KEY_DOWN)
+			MATRIX_KEY(5, 3, KEY_F1)
+			MATRIX_KEY(5, 4, KEY_SEND)
+			MATRIX_KEY(5, 5, KEY_F2)
+		>;
+	};
+};
+
+/*
+ * The stock firmware has a 5 MiB peripheral region at 0x8d500000 and its own kc_region
+ * right after it, so the SoC defaults (7 MiB wcnss, mba at 0x8dc00000) would run into
+ * kc_region. The WCNSS image takes all of the 5 MiB (0x8d500000-0x8d9fac10); the MBA goes
+ * where its own ELF header puts it.
+ */
+&wcnss_mem {
+	reg = <0x8d500000 0x500000>;
+};
+
+&mba_mem {
+	reg = <0x8ea00000 0x100000>;
+};
+
+/* L16 (2.95 V) powers the pads of GPIO 22/23; Android leaves it on without a consumer. */
+&pm8916_l16 {
+	regulator-min-microvolt = <2950000>;
+	regulator-max-microvolt = <2950000>;
+	regulator-always-on;
+};
+
+/* Panel supplies, from the stock DSI panel entries: vdd 3.04 V (2.8 V on the KYF31), vddio 1.8 V */
+&pm8916_l15 {
+	regulator-min-microvolt = <1800000>;
+	regulator-max-microvolt = <1800000>;
+};
+
+&pm8916_l17 {
+	regulator-min-microvolt = <3040000>;
+	regulator-max-microvolt = <3040000>;
+};
+
+&pm8916_vib {
+	status = "okay";
+};
+
+/* The side (manner) key; stock reports the unnamed code 254, which libinput drops. */
+&pm8916_resin {
+	linux,code = <KEY_CAMERA>;
+	/* Reachable with the phone closed: shows the clock on the outer display */
+	wakeup-source;
+	status = "okay";
+};
+
+&sdhc_1 {
+	status = "okay";
+};
+
+&sdhc_2 {
+	/* No card-detect line; the slot sits behind the battery */
+	broken-cd;
+	status = "okay";
+};
+
+/* USB must remain available without the external charger driver. */
+&usb {
+	dr_mode = "peripheral";
+	usb-role-switch;
+	status = "okay";
+};
+
+&usb_hs_phy {
+	/* Tuning from the stock qcom,hsusb-otg-phy-init-seq */
+	qcom,init-seq = /bits/ 8 <0x0 0x73>,
+				 <0x1 0x3f>,
+				 <0x2 0x33>,
+				 <0x3 0x33>;
+};
+
+/*
+ * Sound through QDSP6 in the modem firmware, as on stock. Driving LPASS directly as MSM8916
+ * phones can (apq8016-sbc) resets the board the moment lpass-cpu touches its registers (PON:
+ * PS_HOLD, not the watchdog); stock also leaves LPASS to the modem. The codec is the
+ * internal one, the digital part in the SoC and the analog part in the PM8916.
+ * The modem needs its firmware (modem partition, image/) and rmtfs, pd-mapper and
+ * tqftpserv in userspace; it is started from userspace once those are up.
+ */
+&apr {
+	status = "okay";
+};
+
+/* The outer display's controller; the camera module on this bus is not supported */
+&blsp_i2c1 {
+	status = "okay";
+
+	/* 128x36 monochrome OLED on the outside of the lid (stock "kc,disp_ext_sub") */
+	display@30 {
+		compatible = "ldt,ld7032";
+		reg = <0x30>;
+		vh-gpios = <&tlmm 31 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&tlmm 12 GPIO_ACTIVE_LOW>;
+		vdd-supply = <&pm8916_l5>;
+		vio-supply = <&pm8916_l6>;
+	};
+};
+
+/*
+ * LV5216 backlight and LEDs (0x74), accelerometer (0x19). The USB Type-C
+ * controller (0x1d), the USB switch (0x41) and the compass (0x15) are left to
+ * their power-on state.
+ */
+&blsp_i2c5 {
+	status = "okay";
+
+	backlight: backlight@74 {
+		compatible = "sanyo,lv5216";
+		reg = <0x74>;
+		reset-gpios = <&tlmm 29 GPIO_ACTIVE_LOW>;
+		keypad-led-gpios = <&tlmm 24 GPIO_ACTIVE_HIGH>;
+	};
+
+	/* Stock "u2dh" (LIS2DH family on the KYF31) */
+	accelerometer@19 {
+		compatible = "st,lis2dh12-accel";
+		reg = <0x19>;
+		vdd-supply = <&pm8916_l5>;
+		vddio-supply = <&pm8916_l5>;
+	};
+};
+
+/*
+ * The charger is an SMB358 at 0x57 on blsp_i2c4 (STAT on GPIO 58). It charges
+ * on its own defaults; no driver is bound yet.
+ */
+
+/* Adreno 304, render only: the display is on the MDP3 driver (msm.separate_gpu_kms=1) */
+&gpu {
+	status = "okay";
+};
+
+&lpass {
+	status = "reserved"; /* controlled by QDSP6 */
+};
+
+&lpass_codec {
+	status = "okay";
+};
+
+&mpss {
+	status = "okay";
+};
+
+&pm8916_bms {
+	monitored-battery = <&battery>;
+	io-channels = <&pm8916_vadc VADC_VBAT_SNS>;
+	io-channel-names = "vbat";
+	status = "okay";
+};
+
+&pm8916_codec {
+	/* stock: qcom,msm-mbhc-hphl-swh = 1 (normally closed), gnd-swh = 0 (normally open) */
+	qcom,gnd-jack-type-normally-open;
+	qcom,micbias1-ext-cap;
+	status = "okay";
+};
+
+&q6afedai {
+	dai@16 {
+		reg = <PRIMARY_MI2S_RX>;
+		qcom,sd-lines = <0 1>;
+	};
+
+	dai@20 {
+		reg = <TERTIARY_MI2S_TX>;
+		qcom,sd-lines = <0 1>;
+	};
+};
+
+&q6asmdai {
+	dai@0 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
+		direction = <Q6ASM_DAI_RX>;
+	};
+
+	dai@1 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA2>;
+		direction = <Q6ASM_DAI_TX>;
+	};
+};
+
+/*
+ * Outputs: the loudspeaker on the codec's speaker driver, the earpiece on EAR through the
+ * GPIO 1 amplifier, a headset jack on HPH. Microphones as on stock: AMIC1/3 on MIC BIAS
+ * External, AMIC2 (the headset's) on Internal2.
+ */
+&sound {
+	compatible = "qcom,msm8916-qdsp6-sndcard";
+	model = "kyf39";
+	aux-devs = <&earpiece_amp>;
+	widgets =
+		"Speaker", "Loudspeaker",
+		"Speaker", "Earpiece";
+	audio-routing =
+		"Loudspeaker", "SPK_OUT",
+		"Earpiece Amp INL", "EAR",
+		"Earpiece Amp INR", "EAR",
+		"Earpiece", "Earpiece Amp OUTL",
+		"Headphone Jack", "HPH_L",
+		"Headphone Jack", "HPH_R",
+		"AMIC1", "MIC BIAS External1",
+		"AMIC2", "MIC BIAS Internal2",
+		"AMIC3", "MIC BIAS External1";
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&cdc_pdm_default>;
+	pinctrl-1 = <&cdc_pdm_sleep>;
+	status = "okay";
+
+	frontend0-dai-link {
+		link-name = "MultiMedia1";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
+		};
+	};
+
+	frontend1-dai-link {
+		link-name = "MultiMedia2";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
+		};
+	};
+
+	/* Call audio of the modem's IMS calls (au is LTE only), opened while a call is up */
+	volte-dai-link {
+		link-name = "VoLTE";
+
+		cpu {
+			sound-dai = <&q6voicedai VOLTE>;
+		};
+	};
+
+	backend0-dai-link {
+		link-name = "Primary MI2S";
+
+		cpu {
+			sound-dai = <&q6afedai PRIMARY_MI2S_RX>;
+		};
+		platform {
+			sound-dai = <&q6routing>;
+		};
+		codec {
+			sound-dai = <&lpass_codec 0>, <&pm8916_codec 0>;
+		};
+	};
+
+	backend1-dai-link {
+		link-name = "Tertiary MI2S";
+
+		cpu {
+			sound-dai = <&q6afedai TERTIARY_MI2S_TX>;
+		};
+		platform {
+			sound-dai = <&q6routing>;
+		};
+		codec {
+			sound-dai = <&lpass_codec 1>, <&pm8916_codec 1>;
+		};
+	};
+};
+
+&venus {
+	firmware-name = "venus.mbn";
+	status = "okay";
+};
+
+&venus_mem {
+	status = "okay";
+};
+
+&wcnss {
+	status = "okay";
+};
+
+&wcnss_iris {
+	/* The stock DT autodetects it; WCN3620 (2.4 GHz, with FM) as on most MSM8909 phones */
+	compatible = "qcom,wcn3620";
+};
+
+&tlmm {
+	earpiece_amp_default: earpiece-amp-default-state {
+		pins = "gpio1";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	lid_default: lid-default-state {
+		pins = "gpio25";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	keypad_row_default: keypad-row-default-state {
+		pins = "gpio94", "gpio97", "gpio96", "gpio90", "gpio98", "gpio91";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	keypad_col_default: keypad-col-default-state {
+		pins = "gpio16", "gpio17", "gpio34", "gpio57", "gpio92", "gpio111",
+		       "gpio28", "gpio33";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+&pm8916_vadc {
+	channel@6 {
+		reg = <VADC_VBAT_SNS>;
+		qcom,pre-scaling = <1 3>;
+	};
+
+	channel@30 {
+		reg = <0x30>;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <2000>;
+	};
+};
+
+#include "qcom-msm8909-kyf31-mdp3-lite.dtsi"
+
+/* The display: the MDP3/DSI video pipeline lk2nd started, adopted by msm-mdp3-lite */
+&mdp3_lite {
+	memory-region = <&mdp3_splash>;
+	status = "okay";
+};
+
+/*
+ * The DSI PLL's vddio (stock mdss_dsi_pll_8909) is shared with the camera's DOVDD and
+ * the I2C pull-ups: the camera turning it off before the display driver takes its vote
+ * stops the DSI clocks, and the panel goes dark.
+ */
+&pm8916_l6 {
+	regulator-boot-on;
+	regulator-always-on;
+};
