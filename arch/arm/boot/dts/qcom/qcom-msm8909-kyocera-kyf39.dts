@@ -234,15 +234,15 @@
 	regulator-always-on;
 };
 
-/* Panel supplies, from the stock DSI panel entries: vdd 3.04 V (2.8 V on the KYF31), vddio 1.8 V */
+/* Panel supplies, from the stock DT: vdd 3.0375 V (0x2e593c; 2.8 V on the KYF31), vddio 1.8 V */
 &pm8916_l15 {
 	regulator-min-microvolt = <1800000>;
 	regulator-max-microvolt = <1800000>;
 };
 
 &pm8916_l17 {
-	regulator-min-microvolt = <3040000>;
-	regulator-max-microvolt = <3040000>;
+	regulator-min-microvolt = <3037500>;
+	regulator-max-microvolt = <3037500>;
 };
 
 &pm8916_vib {
