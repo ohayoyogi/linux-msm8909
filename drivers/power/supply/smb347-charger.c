@@ -15,10 +15,17 @@
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/i2c.h>
+#include <linux/alarmtimer.h>
+#include <linux/iio/consumer.h>
 #include <linux/power_supply.h>
+#include <linux/pm.h>
+#include <linux/pm_wakeup.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/regulator/consumer.h>
 #include <linux/regulator/driver.h>
+#include <linux/usb/role.h>
+#include <linux/workqueue.h>
 
 #include <dt-bindings/power/summit,smb347-charger.h>
 
@@ -132,6 +139,17 @@
 
 #define SMB347_MAX_REGISTER			0x3f
 
+/*
+ * With summit,keep-config, charge only with the configuration at or below these
+ * limits and the battery in this range (millidegrees Celsius).
+ */
+#define SMB358_KEEP_FLOAT_MAX			0x23	/* 4200 mV */
+#define SMB358_KEEP_FCC_MAX			1	/* 450 mA */
+#define SMB358_KEEP_TEMP_MIN			12000
+#define SMB358_KEEP_TEMP_MAX			42000
+#define SMB358_KEEP_TEMP_HYST			2000
+#define SMB358_KEEP_WAKE_SEC			60
+
 /**
  * struct smb347_charger - smb347 charger instance
  * @dev: pointer to device
@@ -176,6 +194,19 @@
  *		    (driver/pin controls)
  * @inok_polarity: polarity of INOK signal which denotes presence of external
  *		   power supply
+ * @keep_config: keep the boot loader's configuration and only switch
+ *		 charging on and off (summit,keep-config)
+ * @monitor_work: polls the charger while it runs with @keep_config
+ * @last_status: charge status last reported to user space, or -1
+ * @role_online: USB input state last passed to the USB role switch, or -1
+ * @batt_temp: battery temperature channel, or %NULL
+ * @temp: last battery temperature read (in milli degree C)
+ * @temp_valid: @temp holds a value from the last read
+ * @charge_on: charging is currently allowed
+ * @logged_on: charging state last logged
+ * @wake_alarm: wakes the system to poll the charger while USBIN is present
+ * @stat_irq: interrupt on the STAT pin, or 0
+ * @stat_wake: @stat_irq is armed as a wakeup source
  *
  * @use_main, @use_usb, and @use_usb_otg are means to enable/disable
  * hardware support for these. This is useful when we want to have for
@@ -225,6 +256,18 @@ struct smb347_charger {
 	bool			use_usb_otg;
 	unsigned int		enable_control;
 	unsigned int		inok_polarity;
+	bool			keep_config;
+	struct delayed_work	monitor_work;
+	int			last_status;
+	int			role_online;
+	struct iio_channel	*batt_temp;
+	int			temp;
+	bool			temp_valid;
+	bool			charge_on;
+	bool			logged_on;
+	struct alarm		wake_alarm;
+	int			stat_irq;
+	bool			stat_wake;
 };
 
 enum smb_charger_chipid {
@@ -324,9 +367,9 @@ static int smb347_update_ps_status(struct smb347_charger *smb)
 	if (smb->use_usb)
 		usb = !(val & IRQSTAT_E_USBIN_UV_STAT);
 
-	ret = smb->mains_online != dc || smb->usb_online != usb;
-	smb->mains_online = dc;
-	smb->usb_online = usb;
+	ret = smb->mains_online != dc || READ_ONCE(smb->usb_online) != usb;
+	WRITE_ONCE(smb->mains_online, dc);
+	WRITE_ONCE(smb->usb_online, usb);
 
 	return ret;
 }
@@ -342,7 +385,7 @@ static int smb347_update_ps_status(struct smb347_charger *smb)
  */
 static bool smb347_is_ps_online(struct smb347_charger *smb)
 {
-	return smb->usb_online || smb->mains_online;
+	return READ_ONCE(smb->usb_online) || READ_ONCE(smb->mains_online);
 }
 
 /**
@@ -1048,7 +1091,7 @@ static int smb347_get_charging_status(struct smb347_charger *smb,
 	unsigned int val;
 
 	if (psy->desc->type == POWER_SUPPLY_TYPE_USB) {
-		if (!smb->usb_online)
+		if (!READ_ONCE(smb->usb_online))
 			return POWER_SUPPLY_STATUS_DISCHARGING;
 	} else {
 		if (!smb->mains_online)
@@ -1107,9 +1150,15 @@ static int smb347_get_property_locked(struct power_supply *psy,
 		val->intval = ret;
 		break;
 
+	case POWER_SUPPLY_PROP_TEMP:
+		if (!READ_ONCE(smb->temp_valid))
+			return -ENODATA;
+		val->intval = READ_ONCE(smb->temp) / 100;
+		break;
+
 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
 		if (psy->desc->type == POWER_SUPPLY_TYPE_USB) {
-			if (!smb->usb_online)
+			if (!READ_ONCE(smb->usb_online))
 				return -ENODATA;
 		} else {
 			if (!smb->mains_online)
@@ -1135,7 +1184,7 @@ static int smb347_get_property_locked(struct power_supply *psy,
 
 	case POWER_SUPPLY_PROP_ONLINE:
 		if (psy->desc->type == POWER_SUPPLY_TYPE_USB)
-			val->intval = smb->usb_online;
+			val->intval = READ_ONCE(smb->usb_online);
 		else
 			val->intval = smb->mains_online;
 		break;
@@ -1186,6 +1235,7 @@ static enum power_supply_property smb347_properties[] = {
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
+	POWER_SUPPLY_PROP_TEMP,	/* only with a battery temperature channel: keep last */
 };
 
 static bool smb347_volatile_reg(struct device *dev, unsigned int reg)
@@ -1504,10 +1554,18 @@ static const struct power_supply_desc smb347_mains_desc = {
 	.type		= POWER_SUPPLY_TYPE_MAINS,
 	.get_property	= smb347_get_property,
 	.properties	= smb347_properties,
-	.num_properties	= ARRAY_SIZE(smb347_properties),
+	.num_properties	= ARRAY_SIZE(smb347_properties) - 1,
 };
 
 static const struct power_supply_desc smb347_usb_desc = {
+	.name		= "smb347-usb",
+	.type		= POWER_SUPPLY_TYPE_USB,
+	.get_property	= smb347_get_property,
+	.properties	= smb347_properties,
+	.num_properties	= ARRAY_SIZE(smb347_properties) - 1,
+};
+
+static const struct power_supply_desc smb347_usb_temp_desc = {
 	.name		= "smb347-usb",
 	.type		= POWER_SUPPLY_TYPE_USB,
 	.get_property	= smb347_get_property,
@@ -1527,6 +1585,225 @@ static const struct regulator_desc smb347_usb_vbus_regulator_desc = {
 	.fixed_uV	= 5000000,
 	.n_voltages	= 1,
 };
+
+static void smb347_monitor_role(struct smb347_charger *smb)
+{
+	struct usb_role_switch *sw;
+	bool online = READ_ONCE(smb->usb_online);
+	int ret;
+
+	if (online == smb->role_online ||
+	    !device_property_present(smb->dev, "usb-role-switch"))
+		return;
+
+	sw = usb_role_switch_get(smb->dev);
+	if (IS_ERR_OR_NULL(sw))
+		return;
+
+	ret = usb_role_switch_set_role(sw, online ? USB_ROLE_DEVICE : USB_ROLE_NONE);
+	usb_role_switch_put(sw);
+	if (ret) {
+		dev_warn_ratelimited(smb->dev, "cannot set USB role: %d\n", ret);
+		smb->role_online = -1;
+		return;
+	}
+
+	smb->role_online = online;
+}
+
+/* Write only the charge enable bit, and only if the chip has it otherwise. */
+static int smb358_set_charging(struct smb347_charger *smb, bool on)
+{
+	unsigned int cmd, want;
+	int ret;
+
+	ret = regmap_read_bypassed(smb->regmap, CMD_A, &cmd);
+	if (ret)
+		return ret;
+	want = on ? cmd | CMD_A_CHG_ENABLED : cmd & ~CMD_A_CHG_ENABLED;
+	return want == cmd ? 0 : regmap_write(smb->regmap, CMD_A, want);
+}
+
+/* The configuration is read each time: a reset of the chip brings back its defaults. */
+static bool smb358_config_ok(struct smb347_charger *smb)
+{
+	unsigned int cur, volt, pin;
+
+	if (regmap_read_bypassed(smb->regmap, CFG_CHARGE_CURRENT, &cur) ||
+	    regmap_read_bypassed(smb->regmap, CFG_FLOAT_VOLTAGE, &volt) ||
+	    regmap_read_bypassed(smb->regmap, CFG_PIN, &pin))
+		return false;
+
+	return (cur & CFG_CHARGE_CURRENT_FCC_MASK) >> CFG_CHARGE_CURRENT_FCC_SHIFT <=
+			SMB358_KEEP_FCC_MAX &&
+	       (volt & CFG_FLOAT_VOLTAGE_FLOAT_MASK) <= SMB358_KEEP_FLOAT_MAX &&
+	       !(pin & CFG_PIN_EN_CTRL_MASK);
+}
+
+/* Returns an error if the charge enable bit could not be written. */
+static int smb358_control(struct smb347_charger *smb, bool online, bool log)
+{
+	int temp, ret, hyst = smb->charge_on ? 0 : SMB358_KEEP_TEMP_HYST;
+	bool on;
+
+	if (!IS_REACHABLE(CONFIG_IIO) || !smb->batt_temp)
+		return 0;
+
+	ret = iio_read_channel_processed(smb->batt_temp, &temp);
+	if (ret >= 0)
+		WRITE_ONCE(smb->temp, temp);
+	WRITE_ONCE(smb->temp_valid, ret >= 0);
+
+	on = online && ret >= 0 && temp >= SMB358_KEEP_TEMP_MIN + hyst &&
+	     temp < SMB358_KEEP_TEMP_MAX - hyst && smb358_config_ok(smb);
+	ret = smb358_set_charging(smb, on);
+	if (ret) {
+		dev_warn_ratelimited(smb->dev, "cannot switch charging: %d\n", ret);
+		return ret;
+	}
+	if (log && on != smb->logged_on) {
+		dev_info(smb->dev, "charging %s\n", on ? "allowed" : "off");
+		smb->logged_on = on;
+	}
+	smb->charge_on = on;
+	return 0;
+}
+
+/*
+ * Keep an alarm SMB358_KEEP_WAKE_SEC ahead while USBIN is present, so that
+ * it is already queued whenever alarmtimer programs the RTC for suspend.
+ */
+static bool smb358_arm(struct smb347_charger *smb, bool online)
+{
+	if (online && device_may_wakeup(smb->dev) && alarmtimer_get_rtcdev() &&
+	    alarm_start_timer(&smb->wake_alarm,
+			      ktime_set(SMB358_KEEP_WAKE_SEC, 0), true))
+		return true;
+
+	alarm_cancel(&smb->wake_alarm);
+	return false;
+}
+
+static void smb347_monitor(struct work_struct *work)
+{
+	struct smb347_charger *smb =
+		container_of(to_delayed_work(work), struct smb347_charger, monitor_work);
+	int changed, status;
+	bool online;
+
+	changed = smb347_update_ps_status(smb);
+	online = changed >= 0 && READ_ONCE(smb->usb_online);
+	smb358_control(smb, online, true);
+	smb358_arm(smb, online);
+	if (changed >= 0) {
+		status = smb347_get_charging_status(smb, smb->usb);
+		if (changed || (status >= 0 && status != smb->last_status))
+			power_supply_changed(smb->usb);
+		if (status >= 0)
+			smb->last_status = status;
+
+		smb347_monitor_role(smb);
+	}
+
+	queue_delayed_work(system_freezable_wq, &smb->monitor_work, HZ);
+}
+
+static void smb358_stop(struct smb347_charger *smb)
+{
+	if (smb->stat_irq)
+		disable_irq(smb->stat_irq);
+	alarm_cancel(&smb->wake_alarm);
+	cancel_delayed_work_sync(&smb->monitor_work);
+	if (smb358_control(smb, false, true))
+		dev_err(smb->dev, "charging may still be on\n");
+}
+
+static void smb358_stat_unwake(struct smb347_charger *smb)
+{
+	int ret;
+
+	if (!smb->stat_wake)
+		return;
+	ret = disable_irq_wake(smb->stat_irq);
+	if (ret)
+		dev_warn(smb->dev, "cannot disable STAT wake: %d\n", ret);
+	else
+		smb->stat_wake = false;
+}
+
+/* STAT goes low when charging starts and high when it stops. */
+static irqreturn_t smb358_stat_irq(int irq, void *data)
+{
+	struct smb347_charger *smb = data;
+
+	pm_wakeup_dev_event(smb->dev, 1000, true);
+	mod_delayed_work(system_freezable_wq, &smb->monitor_work, 0);
+	return IRQ_HANDLED;
+}
+
+/* Wake for long enough that the monitor runs once after resume. */
+static void smb358_wake(struct alarm *alarm, ktime_t now)
+{
+	struct smb347_charger *smb =
+		container_of(alarm, struct smb347_charger, wake_alarm);
+
+	pm_wakeup_dev_event(smb->dev, 1000, true);
+}
+
+static int smb347_suspend(struct device *dev)
+{
+	struct smb347_charger *smb = dev_get_drvdata(dev);
+	bool online, allow;
+	int ret;
+
+	if (!smb->keep_config)
+		return 0;
+
+	cancel_delayed_work_sync(&smb->monitor_work);
+	smb->role_online = -1;
+	smb->last_status = -1;
+
+	if (smb->stat_irq && device_may_wakeup(dev) && !smb->stat_wake) {
+		ret = enable_irq_wake(smb->stat_irq);
+		if (ret)
+			dev_warn(dev, "cannot enable STAT wake: %d\n", ret);
+		else
+			smb->stat_wake = true;
+	}
+
+	/*
+	 * Check the temperature once more. With USBIN, keep charging only if
+	 * the alarm can wake the system to check it again. Without, leave
+	 * charging on only if STAT wakes the system: a cable plugged in sleep
+	 * then starts charging, and the monitor checks the temperature after
+	 * resume. Do not sleep with the bit in an unknown state.
+	 */
+	ret = smb347_update_ps_status(smb);
+	online = ret >= 0 && READ_ONCE(smb->usb_online);
+	allow = ret >= 0 && (online ? smb358_arm(smb, true) : smb->stat_wake);
+	if (!online)
+		alarm_cancel(&smb->wake_alarm);
+	ret = smb358_control(smb, allow, false);
+	if (ret) {
+		smb358_stat_unwake(smb);
+		queue_delayed_work(system_freezable_wq, &smb->monitor_work, 0);
+		return ret;
+	}
+	return 0;
+}
+
+static int smb347_resume(struct device *dev)
+{
+	struct smb347_charger *smb = dev_get_drvdata(dev);
+
+	if (smb->keep_config) {
+		smb358_stat_unwake(smb);
+		queue_delayed_work(system_freezable_wq, &smb->monitor_work, 0);
+	}
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(smb347_pm, smb347_suspend, smb347_resume);
 
 static int smb347_probe(struct i2c_client *client)
 {
@@ -1548,9 +1825,42 @@ static int smb347_probe(struct i2c_client *client)
 	if (!smb->use_mains && !smb->use_usb)
 		return -EINVAL;
 
+	smb->keep_config = device_property_read_bool(dev, "summit,keep-config");
+	if (smb->keep_config) {
+		if (smb->id != SMB358 || !smb->use_usb || smb->use_mains ||
+		    smb->use_usb_otg)
+			return -EINVAL;
+
+		ret = devm_regulator_get_enable_optional(dev, "vdd");
+		if (ret)
+			return dev_err_probe(dev, ret, "cannot enable I2C supply\n");
+
+		if (IS_REACHABLE(CONFIG_IIO) &&
+		    device_property_present(dev, "io-channels")) {
+			smb->batt_temp = devm_iio_channel_get(dev, "batt-temp");
+			if (IS_ERR(smb->batt_temp))
+				return dev_err_probe(dev, PTR_ERR(smb->batt_temp),
+						     "no battery temperature\n");
+			ret = devm_device_init_wakeup(dev);
+			if (ret)
+				return ret;
+		}
+
+		smb->irq_unsupported = true;
+		alarm_init(&smb->wake_alarm, ALARM_BOOTTIME, smb358_wake);
+		smb->role_online = -1;
+		smb->last_status = -1;
+	}
+
 	smb->regmap = devm_regmap_init_i2c(client, &smb347_regmap);
 	if (IS_ERR(smb->regmap))
 		return PTR_ERR(smb->regmap);
+
+	if (smb->keep_config) {
+		ret = smb347_update_ps_status(smb);
+		if (ret < 0)
+			return dev_err_probe(dev, ret, "cannot read USBIN state\n");
+	}
 
 	mains_usb_cfg.drv_data = smb;
 	mains_usb_cfg.fwnode = dev_fwnode(dev);
@@ -1562,10 +1872,25 @@ static int smb347_probe(struct i2c_client *client)
 	}
 
 	if (smb->use_usb) {
-		smb->usb = devm_power_supply_register(dev, &smb347_usb_desc,
+		smb->usb = devm_power_supply_register(dev, smb->batt_temp ?
+						      &smb347_usb_temp_desc : &smb347_usb_desc,
 						      &mains_usb_cfg);
 		if (IS_ERR(smb->usb))
 			return PTR_ERR(smb->usb);
+	}
+
+	if (smb->keep_config) {
+		INIT_DELAYED_WORK(&smb->monitor_work, smb347_monitor);
+		if (client->irq && smb->batt_temp) {
+			ret = devm_request_threaded_irq(dev, client->irq, NULL,
+							smb358_stat_irq, IRQF_ONESHOT,
+							client->name, smb);
+			if (ret)
+				return dev_err_probe(dev, ret, "cannot request STAT\n");
+			smb->stat_irq = client->irq;
+		}
+		queue_delayed_work(system_freezable_wq, &smb->monitor_work, 0);
+		return 0;
 	}
 
 	ret = smb347_get_battery_info(smb);
@@ -1599,6 +1924,11 @@ static void smb347_remove(struct i2c_client *client)
 {
 	struct smb347_charger *smb = i2c_get_clientdata(client);
 
+	if (smb->keep_config) {
+		smb358_stop(smb);
+		return;
+	}
+
 	smb347_usb_vbus_regulator_disable(smb->usb_rdev);
 	smb347_irq_disable(smb);
 }
@@ -1628,6 +1958,7 @@ static struct i2c_driver smb347_driver = {
 	.driver = {
 		.name = "smb347",
 		.of_match_table = smb3xx_of_match,
+		.pm = pm_sleep_ptr(&smb347_pm),
 	},
 	.probe = smb347_probe,
 	.remove = smb347_remove,
@@ -1640,3 +1971,4 @@ MODULE_AUTHOR("Bruce E. Robertson <bruce.e.robertson@intel.com>");
 MODULE_AUTHOR("Mika Westerberg <mika.westerberg@linux.intel.com>");
 MODULE_DESCRIPTION("SMB347 battery charger driver");
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS("IIO_CONSUMER");
