@@ -909,6 +909,8 @@ config CHARGER_SMB347
 	tristate "Summit Microelectronics SMB3XX Battery Charger"
 	depends on I2C
 	depends on REGULATOR
+	depends on USB_ROLE_SWITCH || !USB_ROLE_SWITCH
+	depends on IIO || !IIO
 	select REGMAP_I2C
 	help
 	  Say Y to include support for Summit Microelectronics SMB345,
