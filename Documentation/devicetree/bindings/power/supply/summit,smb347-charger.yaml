@@ -25,6 +25,30 @@ properties:
 
   monitored-battery: true
 
+  vdd-supply:
+    description: I2C interface supply, with summit,keep-config.
+
+  io-channels:
+    maxItems: 1
+    description: Battery temperature, for switching charging with summit,keep-config.
+
+  io-channel-names:
+    const: batt-temp
+
+  summit,keep-config:
+    type: boolean
+    description: |
+      Leave an SMB358 configured as the boot loader did. The state is only
+      reported; with a battery temperature channel, charging is also switched
+      on while the temperature and the configuration allow it. The interrupt,
+      used together with the temperature channel, is the STAT pin in its
+      charging status mode and wakes the system when charging starts or stops.
+      Requires vdd-supply and summit,enable-usb-charging.
+
+  usb-role-switch:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: USB controller role switch notified of USBIN with summit,keep-config.
+
   summit,enable-usb-charging:
     type: boolean
     description: Enable charging through USB.
@@ -125,6 +149,23 @@ allOf:
 
         summit,charge-current-compensation-microamp:
           enum: [250000, 700000, 900000, 1200000]
+
+  - if:
+      required:
+        - summit,keep-config
+    then:
+      properties:
+        compatible:
+          const: summit,smb358
+        summit,enable-mains-charging: false
+        summit,enable-otg-charging: false
+      required:
+        - vdd-supply
+        - summit,enable-usb-charging
+      dependencies:
+        io-channels: [ io-channel-names ]
+        interrupts: [ io-channels ]
+        interrupts-extended: [ io-channels ]
 
 required:
   - compatible
