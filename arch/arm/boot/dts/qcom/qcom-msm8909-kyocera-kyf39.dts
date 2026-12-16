@@ -100,6 +100,56 @@
 					      <3400000 0>;
 	};
 
+	/* The battery's thermistor; the stock driver's table, in mV, as in smb1357_charger.c */
+	batt_therm: battery-thermistor {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		#io-channel-cells = <0>;
+		io-channels = <&pm8916_vadc 0x30>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-table =
+			<(-40000) 1751>,
+			<(-35000) 1732>,
+			<(-30000) 1706>,
+			<(-25000) 1672>,
+			<(-20000) 1630>,
+			<(-15000) 1577>,
+			<(-10000) 1514>,
+			<(-5000) 1440>,
+			<0 1356>,
+			<5000 1264>,
+			<10000 1165>,
+			<15000 1064>,
+			<20000 963>,
+			<25000 865>,
+			<30000 773>,
+			<35000 688>,
+			<40000 612>,
+			<45000 545>,
+			<50000 486>,
+			<55000 435>,
+			<60000 392>,
+			<65000 355>,
+			<70000 324>,
+			<75000 298>,
+			<80000 276>,
+			<85000 258>,
+			<90000 242>,
+			<95000 229>,
+			<100000 218>,
+			<105000 209>,
+			<110000 201>,
+			<115000 194>,
+			<120000 189>,
+			<125000 184>;
+	};
+
+	thermal-zones {
+		battery-thermal {
+			thermal-sensors = <&batt_therm>;
+		};
+	};
+
 	/* The earpiece amplifier (stock "piezo_rec_shdn_n"), GPIO 1 on this board */
 	earpiece_amp: audio-amplifier {
 		compatible = "simple-audio-amplifier";
@@ -334,9 +384,28 @@
 };
 
 /*
- * The charger is an SMB358 at 0x57 on blsp_i2c4 (STAT on GPIO 58). It charges
- * on its own defaults; no driver is bound yet.
+ * SMB358 charger (0x57). The boot loader leaves it at 4.2 V and 450 mA (stock: up
+ * to 4.3 V and 900 mA) with charging off; the driver switches it on while the
+ * battery is within the stock's normal range, 12 to 42 C. STAT (GPIO 58) is low
+ * while it charges.
  */
+&blsp_i2c4 {
+	status = "okay";
+
+	charger: charger@57 {
+		compatible = "summit,smb358";
+		reg = <0x57>;
+		interrupts-extended = <&tlmm 58 IRQ_TYPE_EDGE_BOTH>;
+		pinctrl-0 = <&charger_default>;
+		pinctrl-names = "default";
+		vdd-supply = <&pm8916_l5>;
+		summit,enable-usb-charging;
+		summit,keep-config;
+		io-channels = <&batt_therm>;
+		io-channel-names = "batt-temp";
+		usb-role-switch = <&usb>;
+	};
+};
 
 /* Adreno 304, render only: the display is on the MDP3 driver (msm.separate_gpu_kms=1) */
 &gpu {
@@ -357,6 +426,7 @@
 
 &pm8916_bms {
 	monitored-battery = <&battery>;
+	power-supplies = <&charger>;
 	io-channels = <&pm8916_vadc VADC_VBAT_SNS>;
 	io-channel-names = "vbat";
 	status = "okay";
@@ -493,6 +563,13 @@
 };
 
 &tlmm {
+	charger_default: charger-default-state {
+		pins = "gpio58";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
 	earpiece_amp_default: earpiece-amp-default-state {
 		pins = "gpio1";
 		function = "gpio";
