@@ -24,6 +24,10 @@ properties:
   '#thermal-sensor-cells':
     const: 0
 
+  '#io-channel-cells':
+    const: 0
+    description: The temperature is also provided as an IIO channel.
+
   io-channels:
     maxItems: 1
 
