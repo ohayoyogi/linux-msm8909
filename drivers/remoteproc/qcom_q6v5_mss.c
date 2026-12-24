@@ -1040,9 +1040,14 @@ static void q6v5proc_halt_axi_port(struct q6v5 *qproc,
 	unsigned int val;
 	int ret;
 
-	/* Check if we're already idle */
+	/*
+	 * Check if we're already idle. On MSM8909 the idle bit read while the
+	 * MBA is running (the coredump reclaim) is only a snapshot: skipping the
+	 * halt request and then asserting the MSS restart resets the whole SoC
+	 * now and then. Always request the halt there, as the vendor PIL does.
+	 */
 	ret = regmap_read(halt_map, offset + AXI_IDLE_REG, &val);
-	if (!ret && val)
+	if (!ret && val && qproc->version != MSS_MSM8909)
 		return;
 
 	/* Assert halt request */
