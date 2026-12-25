@@ -21,6 +21,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/pm_wakeup.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/remoteproc.h>
@@ -175,9 +176,15 @@ struct rproc_hexagon_res {
 	bool has_vq6;
 };
 
+/* How long to stay awake after the modem has started */
+#define MSS_START_AWAKE_MS	30000
+
 struct q6v5 {
 	struct device *dev;
 	struct rproc *rproc;
+
+	/* Keeps the system awake while a freshly started modem initializes */
+	struct wakeup_source *start_ws;
 
 	void __iomem *reg_base;
 	void __iomem *rmb_base;
@@ -1708,6 +1715,14 @@ static int q6v5_start(struct rproc *rproc)
 	/* Reset Dump Segment Mask */
 	qproc->current_dump_size = 0;
 
+	/*
+	 * The firmware goes on initializing after it has reported ready, and its
+	 * watchdog bites if the system suspends meanwhile. This needs a wakeup
+	 * source of its own: the pm_relax() that ends the crash handler also
+	 * cancels a timeout set on the device's one.
+	 */
+	__pm_wakeup_event(qproc->start_ws, MSS_START_AWAKE_MS);
+
 	return 0;
 
 reclaim_mpss:
@@ -2071,6 +2086,29 @@ static int q6v5_alloc_memory_region(struct q6v5 *qproc)
 	return 0;
 }
 
+static void q6v5_unregister_start_ws(void *data)
+{
+	wakeup_source_unregister(data);
+}
+
+/* Refuse system suspend from a crash until the restarted modem has settled. */
+static int q6v5_init_wakeup(struct q6v5 *qproc)
+{
+	int ret;
+
+	/* Makes the remoteproc core's pm_stay_awake() during recovery effective. */
+	ret = devm_device_init_wakeup(qproc->dev);
+	if (ret)
+		return ret;
+
+	qproc->start_ws = wakeup_source_register(qproc->dev, "mss-start");
+	if (!qproc->start_ws)
+		return -ENOMEM;
+
+	return devm_add_action_or_reset(qproc->dev, q6v5_unregister_start_ws,
+					qproc->start_ws);
+}
+
 static int q6v5_probe(struct platform_device *pdev)
 {
 	const struct rproc_hexagon_res *desc;
@@ -2195,6 +2233,12 @@ static int q6v5_probe(struct platform_device *pdev)
 	qproc->version = desc->version;
 	qproc->need_mem_protection = desc->need_mem_protection;
 	qproc->has_mba_logs = desc->has_mba_logs;
+
+	if (qproc->version == MSS_MSM8909) {
+		ret = q6v5_init_wakeup(qproc);
+		if (ret)
+			goto detach_proxy_pds;
+	}
 
 	ret = qcom_q6v5_init(&qproc->q6v5, pdev, rproc, MPSS_CRASH_REASON_SMEM, "modem",
 			     qcom_msa_handover);
