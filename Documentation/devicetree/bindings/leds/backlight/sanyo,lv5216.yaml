@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/leds/backlight/sanyo,lv5216.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Sanyo (ON Semiconductor) LV5216 LED driver
+
+maintainers:
+  - ohayoyogi <77435669+ohayoyogi@users.noreply.github.com>
+
+description:
+  I2C LED driver for phones. It drives the LCD backlight, an RGB notification
+  LED and a camera light, and has a boost supply (VLED) for its LEDs.
+
+properties:
+  compatible:
+    const: sanyo,lv5216
+
+  reg:
+    maxItems: 1
+
+  reset-gpios:
+    maxItems: 1
+
+  keypad-led-gpios:
+    description: Switches keypad LEDs that are fed by VLED.
+    maxItems: 1
+
+  sanyo,rgb-led-on-vled:
+    type: boolean
+    description:
+      The RGB LED is fed by the VLED boost supply. Without this property it
+      lights up while VLED is off.
+
+required:
+  - compatible
+  - reg
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        backlight@74 {
+            compatible = "sanyo,lv5216";
+            reg = <0x74>;
+            reset-gpios = <&tlmm 29 GPIO_ACTIVE_LOW>;
+            keypad-led-gpios = <&tlmm 24 GPIO_ACTIVE_HIGH>;
+            sanyo,rgb-led-on-vled;
+        };
+    };
