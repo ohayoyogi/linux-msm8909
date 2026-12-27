@@ -1467,6 +1467,8 @@ patternProperties:
     description: Sancloud Ltd
   "^sandisk,.*":
     description: Sandisk Corporation
+  "^sanyo,.*":
+    description: Sanyo Electric Co., Ltd.
   "^satoz,.*":
     description: Satoz International Co., Ltd
   "^sbs,.*":
