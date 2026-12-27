@@ -22,6 +22,7 @@
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/property.h>
 
 #define LV5216_REGS		0x28
 #define LV5216_REG_POWER	0x00
@@ -102,6 +103,7 @@ struct lv5216 {
 	u8 rgb_duty;			/* Zero for steady light */
 	struct mutex lock;
 	unsigned long users;		/* LV5216_USER_* holding the LED supply on */
+	bool rgb_on_vled;		/* RGB LED fed by the VLED boost supply */
 	u8 regs[LV5216_REGS];
 };
 
@@ -121,7 +123,7 @@ static int lv5216_update(struct lv5216 *lv, u8 reg, u8 mask, u8 val)
 	return lv5216_write(lv, reg, (lv->regs[reg] & ~mask) | (val & mask));
 }
 
-/* Caller holds lock. RGB alone does not need the VLED boost supply. */
+/* Caller holds lock. RGB alone needs the VLED boost supply only if wired to it. */
 static int lv5216_power(struct lv5216 *lv, int user, bool on)
 {
 	unsigned long users = lv->users;
@@ -133,7 +135,7 @@ static int lv5216_power(struct lv5216 *lv, int user, bool on)
 	else
 		__clear_bit(user, &users);
 
-	if (users == BIT(LV5216_USER_RGB))
+	if (users == BIT(LV5216_USER_RGB) && !lv->rgb_on_vled)
 		power = LV5216_POWER_RGB;
 	else
 		power = users ? LV5216_POWER_ON : 0;
@@ -379,6 +381,7 @@ static int lv5216_probe(struct i2c_client *client)
 	if (!lv)
 		return -ENOMEM;
 	lv->client = client;
+	lv->rgb_on_vled = device_property_read_bool(dev, "sanyo,rgb-led-on-vled");
 	ret = devm_mutex_init(dev, &lv->lock);
 	if (ret)
 		return ret;
