@@ -372,6 +372,7 @@
 		reg = <0x74>;
 		reset-gpios = <&tlmm 29 GPIO_ACTIVE_LOW>;
 		keypad-led-gpios = <&tlmm 24 GPIO_ACTIVE_HIGH>;
+		sanyo,rgb-led-on-vled;
 	};
 
 	/* Stock "u2dh" (LIS2DH family on the KYF31) */
