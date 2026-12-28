@@ -1712,8 +1712,9 @@ static void smb358_stop(struct smb347_charger *smb)
 {
 	if (smb->stat_irq)
 		disable_irq(smb->stat_irq);
-	alarm_cancel(&smb->wake_alarm);
+	/* The monitor arms the alarm: stop it first. */
 	cancel_delayed_work_sync(&smb->monitor_work);
+	alarm_cancel(&smb->wake_alarm);
 	if (smb358_control(smb, false, true))
 		dev_err(smb->dev, "charging may still be on\n");
 }
