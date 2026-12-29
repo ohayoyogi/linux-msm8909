@@ -21,7 +21,12 @@
 
 #define OV8856_SCLK			144000000ULL
 #define OV8856_XVCLK_19_2		19200000
+#define OV8856_XVCLK_24			24000000
 #define OV8856_DATA_LANES		4
+
+/* PLL1 (MIPI) and PLL2 (system clock) multipliers */
+#define OV8856_REG_PLL1_MULT		0x0302
+#define OV8856_REG_PLL2_MULT		0x030d
 #define OV8856_RGB_DEPTH		10
 
 #define OV8856_REG_CHIP_ID		0x300a
@@ -1422,6 +1427,7 @@ struct ov8856 {
 	struct v4l2_ctrl_handler ctrl_handler;
 
 	struct clk		*xvclk;
+	u32			xvclk_rate;
 	struct gpio_desc	*reset_gpio;
 	struct regulator_bulk_data supplies[ARRAY_SIZE(ov8856_supply_names)];
 
@@ -1681,6 +1687,37 @@ static int ov8856_write_reg_list(struct ov8856 *ov8856,
 			dev_err_ratelimited(ov8856->dev,
 				    "failed to write reg 0x%4.4x. error = %d",
 				    r_list->regs[i].address, ret);
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * The PLL settings are for a 19.2 MHz xvclk. With 24 MHz, scale both multipliers by
+ * 19.2 / 24 = 4 / 5 so that the MIPI and system clocks stay (within 1 %) the same.
+ */
+static int ov8856_write_pll_list(struct ov8856 *ov8856,
+				 const struct ov8856_reg_list *r_list)
+{
+	unsigned int i;
+	int ret;
+
+	if (ov8856->xvclk_rate != OV8856_XVCLK_24)
+		return ov8856_write_reg_list(ov8856, r_list);
+
+	for (i = 0; i < r_list->num_of_regs; i++) {
+		u16 addr = r_list->regs[i].address;
+		u32 val = r_list->regs[i].val;
+
+		if (addr == OV8856_REG_PLL1_MULT || addr == OV8856_REG_PLL2_MULT)
+			val = DIV_ROUND_CLOSEST(val * 4, 5);
+		ret = ov8856_write_reg(ov8856, addr, 1, val);
+		if (ret) {
+			dev_err_ratelimited(ov8856->dev,
+				    "failed to write reg 0x%4.4x. error = %d",
+				    addr, ret);
 			return ret;
 		}
 	}
@@ -2006,7 +2043,7 @@ static int ov8856_start_streaming(struct ov8856 *ov8856)
 	link_freq_index = ov8856->cur_mode->link_freq_index;
 	reg_list = &ov8856->priv_lane->link_freq_configs[link_freq_index].reg_list;
 
-	ret = ov8856_write_reg_list(ov8856, reg_list);
+	ret = ov8856_write_pll_list(ov8856, reg_list);
 	if (ret) {
 		dev_err(ov8856->dev, "failed to set plls");
 		return ret;
@@ -2276,7 +2313,6 @@ static int ov8856_get_hwcfg(struct ov8856 *ov8856)
 	struct v4l2_fwnode_endpoint bus_cfg = {
 		.bus_type = V4L2_MBUS_CSI2_DPHY
 	};
-	u32 xvclk_rate;
 	int ret;
 	unsigned int i, j;
 
@@ -2288,10 +2324,11 @@ static int ov8856_get_hwcfg(struct ov8856 *ov8856)
 		return dev_err_probe(dev, PTR_ERR(ov8856->xvclk),
 				     "could not get xvclk clock\n");
 
-	xvclk_rate = clk_get_rate(ov8856->xvclk);
-	if (xvclk_rate != OV8856_XVCLK_19_2)
+	ov8856->xvclk_rate = clk_get_rate(ov8856->xvclk);
+	if (ov8856->xvclk_rate != OV8856_XVCLK_19_2 &&
+	    ov8856->xvclk_rate != OV8856_XVCLK_24)
 		dev_warn(dev, "external clock rate %u is unsupported",
-			 xvclk_rate);
+			 ov8856->xvclk_rate);
 
 	if (!is_acpi_node(fwnode)) {
 		ov8856->reset_gpio = devm_gpiod_get_optional(dev, "reset",
