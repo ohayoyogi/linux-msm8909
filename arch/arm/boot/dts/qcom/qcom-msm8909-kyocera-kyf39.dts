@@ -16,8 +16,8 @@
  * "kcBoard"), an MSM8909 flip phone with a PM8916. Same memory map, panel
  * supplies and outer display as the KYF31, but the peripherals moved to other
  * I2C buses and GPIOs, the charger is an SMB358 behind a USB Type-C port, and
- * the camera is a different module (not supported here). Pins are from the
- * stock device tree (kcBoard rev30).
+ * the camera module has an OV8856 instead of the OV8858 (same supplies, pins,
+ * lanes and focus motor). Pins are from the stock device tree (kcBoard rev30).
  */
 / {
 	model = "Kyocera Gratina 4G (KYF39)";
@@ -150,6 +150,19 @@
 		};
 	};
 
+	/* The camera's DVDD comes from an LDO enabled by GPIO 23 (stock "vcamd_ldo_en") */
+	cam_dvdd: regulator-cam-dvdd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_dvdd";
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1200000>;
+		gpio = <&tlmm 23 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_dvdd_default>;
+	};
+
 	/* The earpiece amplifier (stock "piezo_rec_shdn_n"), GPIO 1 on this board */
 	earpiece_amp: audio-amplifier {
 		compatible = "simple-audio-amplifier";
@@ -277,7 +290,16 @@
 	reg = <0x8ea00000 0x100000>;
 };
 
-/* L16 (2.95 V) powers the pads of GPIO 22/23; Android leaves it on without a consumer. */
+/* Camera analog supply (stock cam_vana 2.8 V) */
+&pm8916_l10 {
+	regulator-min-microvolt = <2800000>;
+	regulator-max-microvolt = <2800000>;
+};
+
+/*
+ * L16 (2.95 V) powers the pads of GPIO 22/23 (the camera's DVDD regulator enable);
+ * Android leaves it on without a consumer.
+ */
 &pm8916_l16 {
 	regulator-min-microvolt = <2950000>;
 	regulator-max-microvolt = <2950000>;
@@ -344,9 +366,48 @@
 	status = "okay";
 };
 
-/* The outer display's controller; the camera module on this bus is not supported */
+/* The camera module and the outer display's controller */
 &blsp_i2c1 {
 	status = "okay";
+
+	/* The module's focus motor (stock actuator 0x18, rohm_bu64243gwz) */
+	camera_vcm: focus@c {
+		compatible = "rohm,bu64243gwz";
+		reg = <0x0c>;
+		vcc-supply = <&pm8916_l17>;
+		vio-supply = <&pm8916_l6>;
+	};
+
+	/*
+	 * Sunny module with an OV8856 (stock "sunny_ov8856", 0x20), two lanes as on the KYF31
+	 * (stock lane_assign 0x4320, lane_mask 0x7)
+	 */
+	camera@10 {
+		compatible = "ovti,ov8856";
+		reg = <0x10>;
+		clocks = <&gcc GCC_CAMSS_MCLK0_CLK>;
+		clock-names = "xvclk";
+		assigned-clocks = <&gcc GCC_CAMSS_MCLK0_CLK>;
+		assigned-clock-rates = <24000000>;
+		avdd-supply = <&pm8916_l10>;
+		dovdd-supply = <&pm8916_l6>;
+		dvdd-supply = <&cam_dvdd>;
+		reset-gpios = <&tlmm 35 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_mclk0_default &cam_reset_default>;
+		lens-focus = <&camera_vcm>;
+		rotation = <90>;	/* stock qcom,mount-angle */
+		orientation = <1>;	/* back */
+
+		port {
+			ov8856_ep: endpoint {
+				data-lanes = <1 2>;
+				/* 720 MHz would feed the VFE faster than its 266 MHz clock */
+				link-frequencies = /bits/ 64 <360000000>;
+				remote-endpoint = <&csiphy0_ep>;
+			};
+		};
+	};
 
 	/* 128x36 monochrome OLED on the outside of the lid (stock "kc,disp_ext_sub") */
 	display@30 {
@@ -409,6 +470,23 @@
 };
 
 /* Adreno 304, render only: the display is on the MDP3 driver (msm.separate_gpu_kms=1) */
+&camss {
+	vdda-supply = <&pm8916_l2>;
+	status = "okay";
+
+	ports {
+		port@0 {
+			reg = <0>;
+
+			csiphy0_ep: endpoint {
+				clock-lanes = <1>;
+				data-lanes = <0 2>;
+				remote-endpoint = <&ov8856_ep>;
+			};
+		};
+	};
+};
+
 &gpu {
 	status = "okay";
 };
@@ -564,6 +642,27 @@
 };
 
 &tlmm {
+	cam_mclk0_default: cam-mclk0-default-state {
+		pins = "gpio26";
+		function = "cam_mclk";
+		drive-strength = <4>;
+		bias-disable;
+	};
+
+	cam_reset_default: cam-reset-default-state {
+		pins = "gpio35";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_dvdd_default: cam-dvdd-default-state {
+		pins = "gpio23";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
 	charger_default: charger-default-state {
 		pins = "gpio58";
 		function = "gpio";
