@@ -21,7 +21,12 @@
 
 #define OV8856_SCLK			144000000ULL
 #define OV8856_XVCLK_19_2		19200000
+#define OV8856_XVCLK_24			24000000
 #define OV8856_DATA_LANES		4
+
+/* PLL1 (MIPI) and PLL2 (system clock) multipliers */
+#define OV8856_REG_PLL1_MULT		0x0302
+#define OV8856_REG_PLL2_MULT		0x030d
 #define OV8856_RGB_DEPTH		10
 
 #define OV8856_REG_CHIP_ID		0x300a
@@ -149,6 +154,9 @@ struct ov8856_mode {
 
 	/* Sensor register settings for this resolution */
 	const struct ov8856_reg_list reg_list;
+
+	/* Written after reg_list: what differs from a shared table */
+	const struct ov8856_reg_list reg_list_extra;
 
 	/* Number of data lanes */
 	u8 data_lanes;
@@ -398,6 +406,16 @@ static const struct ov8856_reg lane_2_mode_3280x2464[] = {
 		{0x5b03, 0xcf},
 		{0x5b05, 0x6c},
 		{0x5e00, 0x00}
+};
+
+/*
+ * 3280x2464 on two lanes at the lower link frequency: twice the line length, so that
+ * half the MIPI rate carries the lines (15 fps), and the MIPI timing of that rate.
+ */
+static const struct ov8856_reg lane_2_mode_3280x2464_slow[] = {
+	{0x380c, 0x0f},
+	{0x380d, 0x10},
+	{0x4837, 0x16},
 };
 
 static const struct ov8856_reg lane_2_mode_1640x1232[] = {
@@ -1422,6 +1440,7 @@ struct ov8856 {
 	struct v4l2_ctrl_handler ctrl_handler;
 
 	struct clk		*xvclk;
+	u32			xvclk_rate;
 	struct gpio_desc	*reset_gpio;
 	struct regulator_bulk_data supplies[ARRAY_SIZE(ov8856_supply_names)];
 
@@ -1445,6 +1464,9 @@ struct ov8856 {
 	u8 nlanes;
 
 	const struct ov8856_lane_cfg *priv_lane;
+
+	/* The lane configuration's modes whose link frequency the firmware allows */
+	struct ov8856_mode modes[4];
 	u8 modes_size;
 
 	/* True if the device has been identified */
@@ -1501,6 +1523,26 @@ static const struct ov8856_lane_cfg lane_cfg_2 = {
 			.num_of_regs =
 			ARRAY_SIZE(lane_2_mode_1640x1232),
 			.regs = lane_2_mode_1640x1232,
+		},
+		.link_freq_index = 1,
+		.data_lanes = 2,
+		.default_mbus_index = OV8856_MEDIA_BUS_FMT_SGRBG10_1X10,
+	},
+	{
+		.width = 3280,
+		.height = 2464,
+		.hts = 3856,
+		.vts_def = 2488,
+		.vts_min = 2488,
+		.reg_list = {
+			.num_of_regs =
+			ARRAY_SIZE(lane_2_mode_3280x2464),
+			.regs = lane_2_mode_3280x2464,
+		},
+		.reg_list_extra = {
+			.num_of_regs =
+			ARRAY_SIZE(lane_2_mode_3280x2464_slow),
+			.regs = lane_2_mode_3280x2464_slow,
 		},
 		.link_freq_index = 1,
 		.data_lanes = 2,
@@ -1589,19 +1631,6 @@ static const struct ov8856_lane_cfg lane_cfg_4 = {
 		}}
 };
 
-static unsigned int ov8856_modes_num(const struct ov8856 *ov8856)
-{
-	unsigned int i, count = 0;
-
-	for (i = 0; i < ARRAY_SIZE(ov8856->priv_lane->supported_modes); i++) {
-		if (ov8856->priv_lane->supported_modes[i].width == 0)
-			break;
-		count++;
-	}
-
-	return count;
-}
-
 static u64 to_rate(const s64 *link_freq_menu_items,
 		   u32 f_index, u8 nlanes)
 {
@@ -1681,6 +1710,37 @@ static int ov8856_write_reg_list(struct ov8856 *ov8856,
 			dev_err_ratelimited(ov8856->dev,
 				    "failed to write reg 0x%4.4x. error = %d",
 				    r_list->regs[i].address, ret);
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * The PLL settings are for a 19.2 MHz xvclk. With 24 MHz, scale both multipliers by
+ * 19.2 / 24 = 4 / 5 so that the MIPI and system clocks stay (within 1 %) the same.
+ */
+static int ov8856_write_pll_list(struct ov8856 *ov8856,
+				 const struct ov8856_reg_list *r_list)
+{
+	unsigned int i;
+	int ret;
+
+	if (ov8856->xvclk_rate != OV8856_XVCLK_24)
+		return ov8856_write_reg_list(ov8856, r_list);
+
+	for (i = 0; i < r_list->num_of_regs; i++) {
+		u16 addr = r_list->regs[i].address;
+		u32 val = r_list->regs[i].val;
+
+		if (addr == OV8856_REG_PLL1_MULT || addr == OV8856_REG_PLL2_MULT)
+			val = DIV_ROUND_CLOSEST(val * 4, 5);
+		ret = ov8856_write_reg(ov8856, addr, 1, val);
+		if (ret) {
+			dev_err_ratelimited(ov8856->dev,
+				    "failed to write reg 0x%4.4x. error = %d",
+				    addr, ret);
 			return ret;
 		}
 	}
@@ -2006,7 +2066,7 @@ static int ov8856_start_streaming(struct ov8856 *ov8856)
 	link_freq_index = ov8856->cur_mode->link_freq_index;
 	reg_list = &ov8856->priv_lane->link_freq_configs[link_freq_index].reg_list;
 
-	ret = ov8856_write_reg_list(ov8856, reg_list);
+	ret = ov8856_write_pll_list(ov8856, reg_list);
 	if (ret) {
 		dev_err(ov8856->dev, "failed to set plls");
 		return ret;
@@ -2014,6 +2074,8 @@ static int ov8856_start_streaming(struct ov8856 *ov8856)
 
 	reg_list = &ov8856->cur_mode->reg_list;
 	ret = ov8856_write_reg_list(ov8856, reg_list);
+	if (!ret)
+		ret = ov8856_write_reg_list(ov8856, &ov8856->cur_mode->reg_list_extra);
 	if (ret) {
 		dev_err(ov8856->dev, "failed to set mode");
 		return ret;
@@ -2139,7 +2201,7 @@ static int ov8856_set_format(struct v4l2_subdev *sd,
 	const struct ov8856_mode *mode;
 	s32 vblank_def, h_blank;
 
-	mode = v4l2_find_nearest_size(ov8856->priv_lane->supported_modes,
+	mode = v4l2_find_nearest_size(ov8856->modes,
 				      ov8856->modes_size,
 				      width, height, fmt->format.width,
 				      fmt->format.height);
@@ -2223,9 +2285,9 @@ static int ov8856_enum_frame_size(struct v4l2_subdev *sd,
 	if (index == ARRAY_SIZE(ov8856_mbus_codes))
 		return -EINVAL;
 
-	fse->min_width = ov8856->priv_lane->supported_modes[fse->index].width;
+	fse->min_width = ov8856->modes[fse->index].width;
 	fse->max_width = fse->min_width;
-	fse->min_height = ov8856->priv_lane->supported_modes[fse->index].height;
+	fse->min_height = ov8856->modes[fse->index].height;
 	fse->max_height = fse->min_height;
 
 	return 0;
@@ -2236,7 +2298,7 @@ static int ov8856_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 	struct ov8856 *ov8856 = to_ov8856(sd);
 
 	mutex_lock(&ov8856->mutex);
-	ov8856_update_pad_format(ov8856, &ov8856->priv_lane->supported_modes[0],
+	ov8856_update_pad_format(ov8856, &ov8856->modes[0],
 				 v4l2_subdev_state_get_format(fh->state, 0));
 	mutex_unlock(&ov8856->mutex);
 
@@ -2276,7 +2338,6 @@ static int ov8856_get_hwcfg(struct ov8856 *ov8856)
 	struct v4l2_fwnode_endpoint bus_cfg = {
 		.bus_type = V4L2_MBUS_CSI2_DPHY
 	};
-	u32 xvclk_rate;
 	int ret;
 	unsigned int i, j;
 
@@ -2288,10 +2349,11 @@ static int ov8856_get_hwcfg(struct ov8856 *ov8856)
 		return dev_err_probe(dev, PTR_ERR(ov8856->xvclk),
 				     "could not get xvclk clock\n");
 
-	xvclk_rate = clk_get_rate(ov8856->xvclk);
-	if (xvclk_rate != OV8856_XVCLK_19_2)
+	ov8856->xvclk_rate = clk_get_rate(ov8856->xvclk);
+	if (ov8856->xvclk_rate != OV8856_XVCLK_19_2 &&
+	    ov8856->xvclk_rate != OV8856_XVCLK_24)
 		dev_warn(dev, "external clock rate %u is unsupported",
-			 xvclk_rate);
+			 ov8856->xvclk_rate);
 
 	if (!is_acpi_node(fwnode)) {
 		ov8856->reset_gpio = devm_gpiod_get_optional(dev, "reset",
@@ -2334,27 +2396,42 @@ static int ov8856_get_hwcfg(struct ov8856 *ov8856)
 	else
 		ov8856->priv_lane = &lane_cfg_4;
 
-	ov8856->modes_size = ov8856_modes_num(ov8856);
-
 	if (!bus_cfg.nr_of_link_frequencies) {
 		dev_err(dev, "no link frequencies defined");
 		ret = -EINVAL;
 		goto check_hwcfg_error;
 	}
 
-	for (i = 0; i < ARRAY_SIZE(ov8856->priv_lane->link_freq_menu_items); i++) {
-		for (j = 0; j < bus_cfg.nr_of_link_frequencies; j++) {
-			if (ov8856->priv_lane->link_freq_menu_items[i] ==
-			    bus_cfg.link_frequencies[j])
-				break;
-		}
+	/*
+	 * Offer the modes whose link frequency the firmware lists: a receiver may not
+	 * keep up with the higher one (which some modes have a slower variant for).
+	 */
+	ov8856->modes_size = 0;
+	for (i = 0; i < ARRAY_SIZE(ov8856->priv_lane->supported_modes); i++) {
+		const struct ov8856_mode *mode = &ov8856->priv_lane->supported_modes[i];
+		s64 freq = ov8856->priv_lane->link_freq_menu_items[mode->link_freq_index];
 
-		if (j == bus_cfg.nr_of_link_frequencies) {
-			dev_err(dev, "no link frequency %lld supported",
-				ov8856->priv_lane->link_freq_menu_items[i]);
-			ret = -EINVAL;
-			goto check_hwcfg_error;
-		}
+		if (!mode->width)
+			break;
+		for (j = 0; j < bus_cfg.nr_of_link_frequencies; j++)
+			if (bus_cfg.link_frequencies[j] == freq)
+				break;
+		if (j == bus_cfg.nr_of_link_frequencies)
+			continue;
+		/* a slower variant only when the faster one is not offered */
+		for (j = 0; j < ov8856->modes_size; j++)
+			if (ov8856->modes[j].width == mode->width &&
+			    ov8856->modes[j].height == mode->height)
+				break;
+		if (j < ov8856->modes_size)
+			continue;
+		memcpy(&ov8856->modes[ov8856->modes_size++], mode, sizeof(*mode));
+	}
+
+	if (!ov8856->modes_size) {
+		dev_err(dev, "no mode for the link frequencies");
+		ret = -EINVAL;
+		goto check_hwcfg_error;
 	}
 
 check_hwcfg_error:
@@ -2411,7 +2488,7 @@ static int ov8856_probe(struct i2c_client *client)
 	}
 
 	mutex_init(&ov8856->mutex);
-	ov8856->cur_mode = &ov8856->priv_lane->supported_modes[0];
+	ov8856->cur_mode = &ov8856->modes[0];
 	ov8856->cur_mbus_index = ov8856->cur_mode->default_mbus_index;
 	ret = ov8856_init_controls(ov8856);
 	if (ret) {

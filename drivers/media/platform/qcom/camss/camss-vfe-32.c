@@ -605,11 +605,13 @@ static void vfe_set_demux_cfg(struct vfe_device *vfe, struct vfe_line *line)
 	writel_relaxed(vfe32_bayer[b].odd, vfe->base + VFE_0_DEMUX_ODD_CFG);
 }
 
-/* Main scaler at 1:1: interpolation resolution 3, phase step 1 << 16 */
+/*
+ * Main scaler at 1:1 on the cropped frame: interpolation resolution 3, phase step 1 << 16
+ */
 static void vfe_set_scale_cfg(struct vfe_device *vfe, struct vfe_line *line)
 {
-	u32 w = line->fmt[MSM_VFE_PAD_SINK].width;
-	u32 h = line->fmt[MSM_VFE_PAD_SINK].height;
+	u32 w = line->crop.width;
+	u32 h = line->crop.height;
 
 	writel_relaxed(0x3, vfe->base + VFE_0_SCALE_CFG);
 	writel_relaxed(w << 16 | w, vfe->base + VFE_0_SCALE_H_IMAGE_SIZE);
@@ -620,14 +622,19 @@ static void vfe_set_scale_cfg(struct vfe_device *vfe, struct vfe_line *line)
 	writel_relaxed(0, vfe->base + VFE_0_SCALE_V_STRIPE);
 }
 
-/* The FOV crop, ahead of the main scaler: the whole frame */
+/*
+ * The FOV crop, ahead of the main scaler, as inclusive first << 16 | last: the source
+ * pad's crop rectangle. The write masters take whole 16-pixel columns, so a sink width
+ * that is not a multiple of 16 (the OV8856's 1640) is cropped in the middle.
+ */
 static void vfe_set_crop_cfg(struct vfe_device *vfe, struct vfe_line *line)
 {
-	u32 w = line->fmt[MSM_VFE_PAD_SINK].width;
-	u32 h = line->fmt[MSM_VFE_PAD_SINK].height;
+	const struct v4l2_rect *c = &line->crop;
 
-	writel_relaxed(w - 1, vfe->base + VFE_0_CROP_WIDTH_CFG);
-	writel_relaxed(h - 1, vfe->base + VFE_0_CROP_HEIGHT_CFG);
+	writel_relaxed(c->left << 16 | (c->left + c->width - 1),
+		       vfe->base + VFE_0_CROP_WIDTH_CFG);
+	writel_relaxed(c->top << 16 | (c->top + c->height - 1),
+		       vfe->base + VFE_0_CROP_HEIGHT_CFG);
 }
 
 static void vfe_set_clamp_cfg(struct vfe_device *vfe)
