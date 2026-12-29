@@ -60,6 +60,7 @@ properties:
       This corresponds to the hardware pin XSHUTDOWN which is physically
       active low.
 
+  lens-focus: true
   orientation: true
   rotation: true
 
