@@ -886,8 +886,17 @@ static void vfe_isr_read(struct vfe_device *vfe, u32 *value0, u32 *value1)
 
 static void vfe_violation_read(struct vfe_device *vfe)
 {
-	u32 violation = readl_relaxed(vfe->base + VFE_0_VIOLATION_STATUS);
+	u32 violation;
 
+	/*
+	 * The status stays set until the VFE's reset, and so does the interrupt: left on,
+	 * it takes all of a CPU's time. Report it once for each stream.
+	 */
+	if (!(readl_relaxed(vfe->base + VFE_0_IRQ_MASK_1) & VFE_0_IRQ_MASK_1_VIOLATION))
+		return;
+	vfe_reg_clr(vfe, VFE_0_IRQ_MASK_1, VFE_0_IRQ_MASK_1_VIOLATION);
+
+	violation = readl_relaxed(vfe->base + VFE_0_VIOLATION_STATUS);
 	pr_err_ratelimited("VFE: violation = 0x%08x\n", violation);
 }
 
