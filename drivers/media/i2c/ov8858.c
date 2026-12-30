@@ -60,13 +60,11 @@
 #define OV8858_LONG_GAIN_DEFAULT	0x80
 
 #define OV8858_REG_LONG_DIGIGAIN	OV8858_REG_16BIT(0x350a)
-#define OV8858_LONG_DIGIGAIN_H_MASK	0x3fc0
-#define OV8858_LONG_DIGIGAIN_L_MASK	0x3f
-#define OV8858_LONG_DIGIGAIN_H_SHIFT	2
-#define OV8858_LONG_DIGIGAIN_MIN	0x0
-#define OV8858_LONG_DIGIGAIN_MAX	0x3fff
+/* 12 bits, 0x400 is unity */
+#define OV8858_LONG_DIGIGAIN_MIN	0x400
+#define OV8858_LONG_DIGIGAIN_MAX	0xfff
 #define OV8858_LONG_DIGIGAIN_STEP	1
-#define OV8858_LONG_DIGIGAIN_DEFAULT	0x200
+#define OV8858_LONG_DIGIGAIN_DEFAULT	0x400
 
 #define OV8858_REG_VTS			OV8858_REG_16BIT(0x380e)
 #define OV8858_VTS_MAX			0x7fff
@@ -76,6 +74,32 @@
 #define OV8858_TEST_PATTERN_DISABLE	0x0
 
 #define REG_NULL			0xffff
+
+/*
+ * One-time programmable memory (R2A). The read procedure and the layout are those of
+ * Rockchip's GPL ov8858 driver: the lens shading has two groups, the second used when
+ * the first is marked invalid.
+ */
+#define OV8858_REG_ISP_CTRL0		OV8858_REG_8BIT(0x5000)
+#define OV8858_ISP_CTRL0_LENC_EN	BIT(7)
+#define OV8858_REG_ISP_CTRL2		OV8858_REG_8BIT(0x5002)
+#define OV8858_ISP_CTRL2_OTP_DPC_EN	BIT(3)
+#define OV8858_REG_OTP_MODE		OV8858_REG_8BIT(0x3d84)
+#define OV8858_OTP_MODE_MANUAL		0xc0
+#define OV8858_REG_OTP_START		OV8858_REG_16BIT(0x3d88)
+#define OV8858_REG_OTP_END		OV8858_REG_16BIT(0x3d8a)
+#define OV8858_REG_OTP_LOAD		OV8858_REG_8BIT(0x3d81)
+#define OV8858_OTP_BASE			0x7010
+#define OV8858_OTP_END_R2A		0x720a
+#define OV8858_OTP_LENC_FLAG		0x7028
+#define OV8858_OTP_LENC_GROUP1		0x7029
+#define OV8858_OTP_LENC_GROUP2		0x711a
+#define OV8858_OTP_LENC_SIZE		240
+#define OV8858_REG_LENC_BASE		0x5800
+
+static bool otp_lenc = true;
+module_param(otp_lenc, bool, 0644);
+MODULE_PARM_DESC(otp_lenc, "Apply the module's lens shading calibration from OTP");
 
 static const char * const ov8858_supply_names[] = {
 	"avdd",		/* Analog power */
@@ -117,6 +141,12 @@ struct ov8858 {
 	struct v4l2_ctrl	*vblank;
 
 	const struct regval	*global_regs;
+
+	bool			r2a;
+
+	/* Lens shading calibration read from the OTP, if valid */
+	bool			otp_lenc_valid;
+	u8			otp_lenc[OV8858_OTP_LENC_SIZE];
 
 	unsigned int		num_lanes;
 };
@@ -1203,7 +1233,7 @@ static const struct ov8858_mode ov8858_modes[] = {
 		.height = 2448,
 		.exp_def = 2464,
 		.hts_def = 1940 * 2,
-		.vts_def = 2472,
+		.vts_def = 2488,
 		.reg_modes = {
 			.mode_2lanes = ov8858_3264x2448_regs_2lane,
 			.mode_4lanes = ov8858_3264x2448_regs_4lane,
@@ -1214,7 +1244,7 @@ static const struct ov8858_mode ov8858_modes[] = {
 		.height = 1224,
 		.exp_def = 1232,
 		.hts_def = 1928 * 2,
-		.vts_def = 1244,
+		.vts_def = 1264,
 		.reg_modes = {
 			.mode_2lanes = ov8858_1632x1224_regs_2lane,
 			.mode_4lanes = ov8858_1632x1224_regs_4lane,
@@ -1316,6 +1346,145 @@ static int ov8858_read(struct ov8858 *ov8858, u32 reg, u32 *val)
 	return 0;
 }
 
+static int ov8858_read_block(struct ov8858 *ov8858, u16 addr, u8 *buf,
+			     size_t len)
+{
+	struct i2c_client *client = v4l2_get_subdevdata(&ov8858->subdev);
+	__be16 addr_be = cpu_to_be16(addr);
+	struct i2c_msg msgs[] = {
+		{ .addr = client->addr, .len = 2, .buf = (u8 *)&addr_be },
+		{ .addr = client->addr, .flags = I2C_M_RD, .len = len, .buf = buf },
+	};
+	int ret;
+
+	ret = i2c_transfer(client->adapter, msgs, ARRAY_SIZE(msgs));
+	if (ret != ARRAY_SIZE(msgs))
+		return ret < 0 ? ret : -EIO;
+
+	return 0;
+}
+
+static int ov8858_write_block(struct ov8858 *ov8858, u16 addr, const u8 *data,
+			      size_t len)
+{
+	struct i2c_client *client = v4l2_get_subdevdata(&ov8858->subdev);
+	u8 *buf;
+	int ret;
+
+	buf = kmalloc(len + 2, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	put_unaligned_be16(addr, buf);
+	memcpy(buf + 2, data, len);
+	ret = i2c_master_send(client, buf, len + 2);
+	kfree(buf);
+
+	return ret == len + 2 ? 0 : (ret < 0 ? ret : -EIO);
+}
+
+/* ----------------------------------------------------------------------------
+ * OTP
+ */
+
+/* Group 1 if its flag bits read 01, else group 2 if its bits read 01, else none */
+static u16 ov8858_otp_group(u8 flag, u16 group1, u16 group2)
+{
+	if ((flag & 0xc0) == 0x40)
+		return group1;
+	if ((flag & 0x30) == 0x10)
+		return group2;
+	return 0;
+}
+
+static u8 ov8858_otp_byte(const u8 *otp, u16 addr)
+{
+	return otp[addr - OV8858_OTP_BASE];
+}
+
+/* Read the R2A OTP once at probe, with the sensor powered. */
+static void ov8858_read_otp(struct ov8858 *ov8858)
+{
+	struct device *dev = ov8858->subdev.dev;
+	const size_t size = OV8858_OTP_END_R2A - OV8858_OTP_BASE + 1;
+	unsigned int i, sum = 0;
+	u32 ctrl2;
+	u16 addr;
+	u8 *otp;
+	int ret;
+
+	otp = kzalloc(size, GFP_KERNEL);
+	if (!otp)
+		return;
+
+	ret = ov8858_read(ov8858, OV8858_REG_ISP_CTRL2, &ctrl2);
+	if (ret)
+		goto out;
+
+	/*
+	 * Load the whole OTP into its buffer, then read the buffer back. The
+	 * load only works while the sensor streams.
+	 */
+	ov8858_write(ov8858, OV8858_REG_SC_CTRL0100, OV8858_MODE_STREAMING, &ret);
+	ov8858_write(ov8858, OV8858_REG_ISP_CTRL2,
+		     ctrl2 & ~OV8858_ISP_CTRL2_OTP_DPC_EN, &ret);
+	ov8858_write(ov8858, OV8858_REG_OTP_MODE, OV8858_OTP_MODE_MANUAL, &ret);
+	ov8858_write(ov8858, OV8858_REG_OTP_START, OV8858_OTP_BASE, &ret);
+	ov8858_write(ov8858, OV8858_REG_OTP_END, OV8858_OTP_END_R2A, &ret);
+	ov8858_write(ov8858, OV8858_REG_OTP_LOAD, 1, &ret);
+	if (ret)
+		goto restore;
+	fsleep(10000);
+
+	ret = ov8858_read_block(ov8858, OV8858_OTP_BASE, otp, size);
+	if (ret) {
+		dev_warn(dev, "Failed to read the OTP: %d\n", ret);
+		goto restore;
+	}
+
+	addr = ov8858_otp_group(ov8858_otp_byte(otp, OV8858_OTP_LENC_FLAG),
+				OV8858_OTP_LENC_GROUP1, OV8858_OTP_LENC_GROUP2);
+	if (addr) {
+		for (i = 0; i < OV8858_OTP_LENC_SIZE; i++) {
+			ov8858->otp_lenc[i] = ov8858_otp_byte(otp, addr + i);
+			sum += ov8858->otp_lenc[i];
+		}
+		ov8858->otp_lenc_valid =
+			ov8858_otp_byte(otp, addr + OV8858_OTP_LENC_SIZE) == sum % 255 + 1;
+		if (!ov8858->otp_lenc_valid)
+			dev_warn(dev, "OTP lens shading checksum mismatch\n");
+	}
+	dev_info(dev, "OTP lens shading %s\n",
+		 ov8858->otp_lenc_valid ? "found" : "absent");
+
+restore:
+	ov8858_write(ov8858, OV8858_REG_ISP_CTRL2, ctrl2, NULL);
+	ov8858_write(ov8858, OV8858_REG_SC_CTRL0100, OV8858_MODE_SW_STANDBY, NULL);
+out:
+	kfree(otp);
+}
+
+static int ov8858_apply_otp(struct ov8858 *ov8858)
+{
+	u32 ctrl0;
+	int ret;
+
+	if (!ov8858->otp_lenc_valid || !otp_lenc)
+		return 0;
+
+	ret = ov8858_write_block(ov8858, OV8858_REG_LENC_BASE, ov8858->otp_lenc,
+				 OV8858_OTP_LENC_SIZE);
+	if (ret)
+		return ret;
+
+	ret = ov8858_read(ov8858, OV8858_REG_ISP_CTRL0, &ctrl0);
+	if (ret)
+		return ret;
+
+	return ov8858_write(ov8858, OV8858_REG_ISP_CTRL0,
+			    ctrl0 | OV8858_ISP_CTRL0_LENC_EN, NULL);
+}
+
 /* ----------------------------------------------------------------------------
  * Streaming
  */
@@ -1347,6 +1516,10 @@ static int ov8858_start_stream(struct ov8858 *ov8858,
 
 	/* 200 usec max to let PLL stabilize. */
 	fsleep(200);
+
+	ret = ov8858_apply_otp(ov8858);
+	if (ret)
+		return ret;
 
 	ret = __v4l2_ctrl_handler_setup(&ov8858->ctrl_handler);
 	if (ret)
@@ -1531,7 +1704,6 @@ static int ov8858_set_ctrl(struct v4l2_ctrl *ctrl)
 	struct i2c_client *client = v4l2_get_subdevdata(&ov8858->subdev);
 	struct v4l2_mbus_framefmt *format;
 	struct v4l2_subdev_state *state;
-	u16 digi_gain;
 	s64 max_exp;
 	int ret;
 
@@ -1570,17 +1742,8 @@ static int ov8858_set_ctrl(struct v4l2_ctrl *ctrl)
 				   ctrl->val, NULL);
 		break;
 	case V4L2_CID_DIGITAL_GAIN:
-		/*
-		 * Digital gain is assembled as:
-		 * 0x350a[7:0] = dgain[13:6]
-		 * 0x350b[5:0] = dgain[5:0]
-		 * Reassemble the control value to write it in one go.
-		 */
-		digi_gain = (ctrl->val & OV8858_LONG_DIGIGAIN_L_MASK)
-			  | ((ctrl->val & OV8858_LONG_DIGIGAIN_H_MASK) <<
-			      OV8858_LONG_DIGIGAIN_H_SHIFT);
 		ret = ov8858_write(ov8858, OV8858_REG_LONG_DIGIGAIN,
-				   digi_gain, NULL);
+				   ctrl->val, NULL);
 		break;
 	case V4L2_CID_VBLANK:
 		ret = ov8858_write(ov8858, OV8858_REG_VTS,
@@ -1797,6 +1960,7 @@ static int ov8858_check_sensor_id(struct ov8858 *ov8858)
 	dev_info(&client->dev, "Detected OV8858 sensor, revision 0x%x\n", id);
 
 	if (id == OV8858_R2A) {
+		ov8858->r2a = true;
 		/* R2A supports 2 and 4 lanes modes. */
 		ov8858->global_regs = ov8858->num_lanes == 4
 				    ? ov8858_global_regs_r2a_4lane
@@ -1934,6 +2098,9 @@ static int ov8858_probe(struct i2c_client *client)
 	ret = ov8858_check_sensor_id(ov8858);
 	if (ret)
 		goto err_power_off;
+
+	if (ov8858->r2a)
+		ov8858_read_otp(ov8858);
 
 	pm_runtime_set_autosuspend_delay(dev, 1000);
 	pm_runtime_use_autosuspend(dev);
