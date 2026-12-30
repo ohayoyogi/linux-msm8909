@@ -469,7 +469,6 @@
 	};
 };
 
-/* Adreno 304, render only: the display is on the MDP3 driver (msm.separate_gpu_kms=1) */
 &camss {
 	vdda-supply = <&pm8916_l2>;
 	status = "okay";
@@ -487,6 +486,7 @@
 	};
 };
 
+/* Adreno 304, render only: the display is on the MDP3 driver (msm.separate_gpu_kms=1) */
 &gpu {
 	status = "okay";
 };
