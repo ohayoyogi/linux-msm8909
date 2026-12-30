@@ -730,3 +730,13 @@
 	regulator-boot-on;
 	regulator-always-on;
 };
+
+/*
+ * The panel's vdd is also the supply of the camera's focus motor, whose driver probes
+ * first and switches it off again. The panel then loses the setup the boot loader gave
+ * it, which the display driver cannot repeat.
+ */
+&pm8916_l17 {
+	regulator-boot-on;
+	regulator-always-on;
+};
