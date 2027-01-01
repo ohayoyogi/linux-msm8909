@@ -429,3 +429,4 @@ module_platform_driver(pm8916_bms_vm_battery_driver);
 MODULE_DESCRIPTION("pm8916 BMS-VM driver");
 MODULE_AUTHOR("Nikita Travkin <nikita@trvn.ru>");
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS("IIO_CONSUMER");
