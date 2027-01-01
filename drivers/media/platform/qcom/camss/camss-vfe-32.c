@@ -399,14 +399,22 @@ static void vfe_bus_reload_wm(struct vfe_device *vfe, u8 wm)
 	wmb();
 }
 
+/*
+ * The gen1 helpers pass address 0 when they are out of buffers and have asked for frames to be
+ * dropped. A frame that has already begun seems to be written all the same; writing to 0, where
+ * the MSM8909 has no memory, is the likely cause of an SoC reset. Leave the previous buffer's
+ * address; for MMAP buffers, the memory stays allocated for as long as the stream runs.
+ */
 static void vfe_wm_set_ping_addr(struct vfe_device *vfe, u8 wm, u32 addr)
 {
-	writel_relaxed(addr, vfe->base + VFE_0_BUS_IMAGE_MASTER_n_WR_PING_ADDR(wm));
+	if (addr)
+		writel_relaxed(addr, vfe->base + VFE_0_BUS_IMAGE_MASTER_n_WR_PING_ADDR(wm));
 }
 
 static void vfe_wm_set_pong_addr(struct vfe_device *vfe, u8 wm, u32 addr)
 {
-	writel_relaxed(addr, vfe->base + VFE_0_BUS_IMAGE_MASTER_n_WR_PONG_ADDR(wm));
+	if (addr)
+		writel_relaxed(addr, vfe->base + VFE_0_BUS_IMAGE_MASTER_n_WR_PONG_ADDR(wm));
 }
 
 static int vfe_wm_get_ping_pong_status(struct vfe_device *vfe, u8 wm)
